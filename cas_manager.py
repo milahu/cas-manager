@@ -24,7 +24,7 @@ import time
 import tomllib
 import uuid
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 IMMUTABLE = 0x10
 # Linux asm-generic _IOR/_IOW('f', nr, long). Kernel reads/writes an int.
 LONG_SIZE = struct.calcsize("@l")
@@ -34,6 +34,19 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = (os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
               | os.O_NOATIME)
 PRINT_LOCK = threading.Lock()
+
+
+# Fixed precedence, strongest first; ties are a deterministic policy rather
+# than a claim that one equally strong algorithm is intrinsically superior.
+HASH_LENGTHS = {
+    "sha3-512": 64, "sha512": 64, "blake2b-512": 64,
+    "sha384": 48, "sha3-256": 32, "sha256": 32,
+    "blake3-256": 32, "blake2b-256": 32, "sha1": 20, "md5": 16,
+}
+HASH_PRIORITY = tuple(HASH_LENGTHS)
+WEAK_HASHES = {"sha1", "md5"}
+DEFAULT_ALGORITHMS = ("sha256", "sha1", "md5", "blake3-256")
+PARALLEL_MIN_BYTES = 256 * 1024
 
 
 class ScanError(Exception):
@@ -72,12 +85,21 @@ class Drive:
 @dataclasses.dataclass(frozen=True)
 class Config:
     database: str
-    algorithm: str
+    algorithms: tuple[str, ...]
     commit_files: int
     commit_seconds: float
     chunk_mib: int
     max_errors: int
     drives: tuple[Drive, ...]
+    hash_workers: int = 2
+
+    @property
+    def primary_algorithm(self):
+        return next(a for a in HASH_PRIORITY if a in self.algorithms)
+
+    @property
+    def algorithm_key(self):
+        return ",".join(a for a in HASH_PRIORITY if a in self.algorithms)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -104,12 +126,14 @@ def load_config(path):
     s = data["scanner"]
     drives = tuple(Drive(d["name"], abs_path(d["root"]), abs_path(d["mount"]),
                          d.get("uuid")) for d in data["drives"])
-    cfg = Config(abs_path(s["database"]), s.get("algorithm", "blake3"),
+    if "algorithm" in s:
+        raise ScanError('Use algorithms = ["sha256", "sha1", "md5", "blake3-256"], not algorithm')
+    algorithms = normalize_algorithms(s.get("algorithms", list(DEFAULT_ALGORITHMS)))
+    cfg = Config(abs_path(s["database"]), algorithms,
                  s.get("commit_files", 1000), s.get("commit_seconds", 60),
-                 s.get("chunk_mib", 8), s.get("max_errors", 100), drives)
-    if cfg.algorithm not in ("blake3", "sha256"):
-        raise ScanError("algorithm must be blake3 or sha256")
-    for n in ("commit_files", "chunk_mib", "max_errors"):
+                 s.get("chunk_mib", 8), s.get("max_errors", 100), drives,
+                 s.get("hash_workers", 2))
+    for n in ("commit_files", "chunk_mib", "max_errors", "hash_workers"):
         if type(getattr(cfg, n)) is not int or getattr(cfg, n) <= 0:
             raise ScanError(f"{n} must be a positive integer")
     if (type(cfg.commit_seconds) not in (int, float)
@@ -166,15 +190,90 @@ def preflight(cfg):
     return vols
 
 
-def get_hasher(algorithm):
-    if algorithm == "sha256":
-        return hashlib.sha256
+def canonical_algorithm(name):
+    if not isinstance(name, str):
+        raise ScanError("Hash algorithm names must be strings")
+    key = re.sub(r"[-_]", "", name.lower())
+    aliases = {re.sub(r"[-_]", "", a): a for a in HASH_PRIORITY}
+    aliases["blake3"] = "blake3-256"
     try:
-        from blake3 import blake3
-    except ImportError as e:
-        raise ScanError("Install blake3 in the Python environment running this command "
-                        "(pip install -r requirements.txt), or use sha256 with a fresh DB") from e
-    return blake3
+        return aliases[key]
+    except KeyError:
+        raise ScanError(f"Unknown hash algorithm {name!r}; supported: {', '.join(HASH_PRIORITY)}")
+
+
+def normalize_algorithms(names):
+    if not isinstance(names, list) or not names:
+        raise ScanError("algorithms must be a nonempty TOML array of algorithm names")
+    normalized = [canonical_algorithm(name) for name in names]
+    if len(set(normalized)) != len(normalized):
+        raise ScanError("Duplicate hash algorithm in configuration")
+    return tuple(a for a in HASH_PRIORITY if a in normalized)
+
+
+def get_hasher(algorithm):
+    if algorithm == "blake3-256":
+        try:
+            from blake3 import blake3
+        except ImportError as e:
+            raise ScanError("Install blake3 in the Python environment running this command "
+                            "(pip install -r requirements.txt), or omit blake3-256 before creating the DB") from e
+        # Outer hashing workers parallelize across algorithms; don't separately
+        # enable a multithreaded BLAKE3 hasher and oversubscribe the CPU.
+        return lambda: blake3(max_threads=1)
+    if algorithm.startswith("blake2b-"):
+        return lambda: hashlib.blake2b(digest_size=HASH_LENGTHS[algorithm])
+    name = algorithm.replace("-", "_")
+    if algorithm in WEAK_HASHES:
+        return lambda: hashlib.new(name, usedforsecurity=False)
+    return lambda: hashlib.new(name)
+
+
+def get_hash_factory(algorithms):
+    factories = {a: get_hasher(a) for a in algorithms}
+
+    def make():
+        return {a: f() for a, f in factories.items()}
+
+    # Validate dependencies, constructors and lengths BEFORE any flags change.
+    try:
+        for a, h in make().items():
+            if len(h.digest()) != HASH_LENGTHS[a]:
+                raise ScanError(f"Unexpected digest length for {a}")
+    except (ValueError, TypeError) as e:
+        raise ScanError(f"Hash algorithm unavailable: {e}") from e
+    return make
+
+
+def compare_hashes(left, right):
+    """Compare maps of canonical algorithm -> raw digest (size checked separately).
+
+    Returns (outcome, strongest shared algorithm or None). Weak-only equality
+    is just a candidate. Never fall back after any stronger mismatch; a
+    secondary disagreement after strongest equality is a conflict.
+    """
+    shared = [a for a in HASH_PRIORITY if a in left and a in right]
+    if not shared:
+        return "unknown", None
+    for a in shared:
+        if len(left[a]) != HASH_LENGTHS[a] or len(right[a]) != HASH_LENGTHS[a]:
+            raise ScanError(f"Invalid digest length for {a}")
+    strongest = shared[0]
+    if left[strongest] != right[strongest]:
+        return "mismatch", strongest
+    if any(left[a] != right[a] for a in shared[1:]):
+        return "conflict", strongest
+    return ("candidate" if strongest in WEAK_HASHES else "match"), strongest
+
+
+def parse_hash(spec):
+    algo, sep, value = spec.partition(":")
+    if not sep:
+        raise ScanError("Use ALGORITHM:HEX (different algorithms may have the same digest length)")
+    algo = canonical_algorithm(algo)
+    if len(value) != 2 * HASH_LENGTHS[algo] or not re.fullmatch(r"[0-9a-fA-F]+", value):
+        raise ScanError(f"{algo} requires exactly {2 * HASH_LENGTHS[algo]} hexadecimal digits")
+    return algo, bytes.fromhex(value)
 
 
 class LinuxFlags:
@@ -217,10 +316,16 @@ CREATE TABLE IF NOT EXISTS inodes(
     blocks INTEGER NOT NULL, nlink INTEGER NOT NULL, mode INTEGER NOT NULL,
     uid INTEGER NOT NULL, gid INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL,
-    flags INTEGER NOT NULL, digest BLOB NOT NULL,
+    flags INTEGER NOT NULL,
     PRIMARY KEY(drive,inode), FOREIGN KEY(drive) REFERENCES drives(name)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS inode_content ON inodes(size,digest,drive);
+CREATE TABLE IF NOT EXISTS hashes(
+    drive TEXT NOT NULL, inode TEXT NOT NULL, algorithm TEXT NOT NULL,
+    digest BLOB NOT NULL CHECK(length(digest)>0),
+    PRIMARY KEY(drive,inode,algorithm),
+    FOREIGN KEY(drive,inode) REFERENCES inodes(drive,inode) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS hash_lookup ON hashes(algorithm,digest);
 CREATE TABLE IF NOT EXISTS entries(
     drive TEXT NOT NULL, path BLOB NOT NULL, top BLOB NOT NULL,
     kind TEXT NOT NULL, inode TEXT, target BLOB,
@@ -235,8 +340,12 @@ CREATE TABLE IF NOT EXISTS errors(
     stage TEXT NOT NULL, message TEXT NOT NULL, time REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS error_attempt ON errors(drive,attempt);
+CREATE VIEW IF NOT EXISTS primary_content AS
+    SELECT i.drive,i.inode,i.size,h.digest
+    FROM hashes h JOIN inodes i ON i.drive=h.drive AND i.inode=h.inode
+    WHERE h.algorithm=(SELECT value FROM meta WHERE key='primary_algorithm');
 CREATE VIEW IF NOT EXISTS contents AS
-    SELECT size,digest FROM inodes GROUP BY size,digest;
+    SELECT size,digest FROM primary_content GROUP BY size,digest;
 """
 
 
@@ -273,14 +382,15 @@ def initialize(cfg, vols):
             if "meta" not in objects:
                 raise ScanError("Existing SQLite database is not a CAS index")
             meta = dict(c.execute("SELECT key,value FROM meta"))
-            if meta.get("schema_version") != SCHEMA_VERSION or meta.get("algorithm") != cfg.algorithm:
+            if meta.get("schema_version") != SCHEMA_VERSION or meta.get("algorithms") != cfg.algorithm_key or meta.get("primary_algorithm") != cfg.primary_algorithm:
                 raise ScanError("Existing database schema or algorithm differs; use a fresh database")
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
         # Keep schema and metadata creation in the same transaction. Closing the
         # connection rolls it back if initialization raises.
         if c.in_transaction:
-            for k, v in (("schema_version", SCHEMA_VERSION), ("algorithm", cfg.algorithm)):
+            for k, v in (("schema_version", SCHEMA_VERSION), ("algorithms", cfg.algorithm_key),
+                         ("primary_algorithm", cfg.primary_algorithm)):
                 old = c.execute("SELECT value FROM meta WHERE key=?", (k,)).fetchone()
                 if old and old[0] != v:
                     raise ScanError(f"DB {k} is {old[0]!r}, expected {v!r}; use a fresh database")
@@ -317,10 +427,10 @@ def row_signature(r):
     return (r[2], r[8], r[9], r[4], r[5], r[6], r[7], r[3])
 
 
-INODE_UPSERT = """INSERT INTO inodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+INODE_UPSERT = """INSERT INTO inodes VALUES (?,?,?,?,?,?,?,?,?,?,?)
  ON CONFLICT(drive,inode) DO UPDATE SET size=excluded.size,blocks=excluded.blocks,
  nlink=excluded.nlink,mode=excluded.mode,uid=excluded.uid,gid=excluded.gid,
- mtime_ns=excluded.mtime_ns,ctime_ns=excluded.ctime_ns,flags=excluded.flags,digest=excluded.digest"""
+ mtime_ns=excluded.mtime_ns,ctime_ns=excluded.ctime_ns,flags=excluded.flags"""
 ENTRY_UPSERT = """INSERT INTO entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
  ON CONFLICT(drive,path) DO UPDATE SET top=excluded.top,kind=excluded.kind,
  inode=excluded.inode,target=excluded.target,mode=excluded.mode,uid=excluded.uid,
@@ -336,6 +446,8 @@ class Worker:
         self.attempt = uuid.uuid4().hex
         self.entries = []
         self.pending_inodes = {}
+        self.pending_hashes = {}
+        self.hash_pool = None
         self.errors = []
         self.visited = self.hashed = self.reused = self.read_bytes = self.error_count = 0
         self.last = time.monotonic()
@@ -353,6 +465,13 @@ class Worker:
             return
         with tx(self.c):
             self.c.executemany(INODE_UPSERT, self.pending_inodes.values())
+            # Replace an inode's whole hash set atomically with its metadata.
+            # No partial hash set or stale digest can be committed.
+            self.c.executemany("DELETE FROM hashes WHERE drive=? AND inode=?",
+                               ((self.name, k) for k in self.pending_hashes))
+            self.c.executemany("INSERT INTO hashes VALUES (?,?,?,?)",
+                ((self.name, k, a, d) for k, hs in self.pending_hashes.items()
+                 for a, d in hs.items()))
             self.c.executemany(ENTRY_UPSERT, self.entries)
             self.c.executemany("INSERT INTO errors VALUES (?,?,?,?,?,?)", self.errors)
             self.c.execute("""UPDATE drives SET updated=?,visited=?,hashed=?,reused=?,
@@ -361,9 +480,10 @@ class Worker:
                  self.read_bytes, self.error_count, self.name))
         self.entries.clear()
         self.pending_inodes.clear()
+        self.pending_hashes.clear()
         self.errors.clear()
         self.last = time.monotonic()
-        log(f"[{self.name}] committed: {self.visited:,} entries, {self.hashed:,} hashes, "
+        log(f"[{self.name}] committed: {self.visited:,} entries, {self.hashed:,} hash sets, "
             f"{self.reused:,} cache hits, {human(self.read_bytes)} read, {self.error_count} errors")
 
     def checkpoint(self):
@@ -391,6 +511,21 @@ class Worker:
         self.visited += 1
         self.checkpoint()
 
+    def update_hashes(self, hashers, block):
+        # Large hashlib updates release the GIL. Each thread owns a distinct
+        # hash object for this chunk; wait for all before reading the next chunk.
+        workers = min(self.cfg.hash_workers, len(hashers))
+        if workers <= 1 or len(block) < PARALLEL_MIN_BYTES:
+            for h in hashers.values():
+                h.update(block)
+            return
+        if self.hash_pool is None:
+            self.hash_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix=f"hash-{self.name}")
+        jobs = [self.hash_pool.submit(h.update, block) for h in hashers.values()]
+        for job in jobs:
+            job.result()
+
     def file(self, parent, name, path, initial):
         fd = os.open(name, FILE_FLAGS, dir_fd=parent)
         try:
@@ -406,16 +541,21 @@ class Worker:
                 raise ScanError("File identity changed")
             key = str(before.st_ino)
             cached = self.pending_inodes.get(key)
+            digests = self.pending_hashes.get(key)
             if cached is None:
                 cached = self.c.execute("SELECT * FROM inodes WHERE drive=? AND inode=?",
                                         (self.name, key)).fetchone()
             hit = (cached is not None and row_signature(cached) == inode_signature(before)
-                   and cached[10] == flags and cached[10] & IMMUTABLE
-                   and len(cached[11]) == 32)
+                   and cached[10] == flags and cached[10] & IMMUTABLE)
             if hit:
-                digest = cached[11]
-            else:
-                h = self.hasher()
+                if digests is None:
+                    digests = dict(self.c.execute(
+                        "SELECT algorithm,digest FROM hashes WHERE drive=? AND inode=?",
+                        (self.name, key)))
+                hit = (set(digests) == set(self.cfg.algorithms)
+                       and all(len(digests[a]) == HASH_LENGTHS[a] for a in self.cfg.algorithms))
+            if not hit:
+                hashers = self.hasher()
                 read = 0
                 while True:
                     self.checkpoint()
@@ -424,10 +564,13 @@ class Worker:
                         break
                     read += len(block)
                     self.read_bytes += len(block)
-                    h.update(block)
+                    self.update_hashes(hashers, block)
                 if read != before.st_size:
                     raise ScanError("File size changed during hashing")
-                digest = h.digest()
+                digests = {a: h.digest() for a, h in hashers.items()}
+                if set(digests) != set(self.cfg.algorithms) or any(
+                        len(digests[a]) != HASH_LENGTHS[a] for a in self.cfg.algorithms):
+                    raise ScanError("Incomplete or invalid hash set")
             after = os.fstat(fd)
             current = os.stat(name, dir_fd=parent, follow_symlinks=False)
             if (not same_file(before, after) or not same_file(after, current)
@@ -437,9 +580,10 @@ class Worker:
                 self.reused += 1
             else:
                 self.hashed += 1
-            self.pending_inodes[key] = (self.name, key, after.st_size, after.st_blocks,
-                after.st_nlink, after.st_mode, after.st_uid, after.st_gid,
-                after.st_mtime_ns, after.st_ctime_ns, flags, digest)
+                self.pending_inodes[key] = (self.name, key, after.st_size, after.st_blocks,
+                    after.st_nlink, after.st_mode, after.st_uid, after.st_gid,
+                    after.st_mtime_ns, after.st_ctime_ns, flags)
+                self.pending_hashes[key] = digests
             self.record(path, after, "file", key)
         finally:
             os.close(fd)
@@ -532,7 +676,11 @@ class Worker:
                 except Stopped:
                     pass
             finally:
-                self.finish(status)
+                try:
+                    self.finish(status)
+                finally:
+                    if self.hash_pool is not None:
+                        self.hash_pool.shutdown(wait=True)
             return status
 
 
@@ -557,13 +705,15 @@ def run_scan(cfg, apply):
         sv = os.statvfs(v.drive.root)
         log(f"{v.drive.name}: {v.drive.root} (mounted at {v.drive.mount}; "
             f"{human(sv.f_bavail*sv.f_frsize)} available)")
+    log(f"Hashes: {cfg.algorithm_key}; primary: {cfg.primary_algorithm}; "
+        f"up to {min(cfg.hash_workers, len(cfg.algorithms))} hashing threads per drive")
     if not apply:
         log("Preflight only: no hashes, database writes or immutable flag changes. "
             "Use scan --apply to start/resume.")
         return 0
     if os.geteuid() != 0:
         raise ScanError("Run scan --apply as root with CAP_LINUX_IMMUTABLE")
-    hasher = get_hasher(cfg.algorithm)
+    hasher = get_hash_factory(cfg.algorithms)
     flags = LinuxFlags()
     os.umask(0o077)
     Path(cfg.database).parent.mkdir(parents=True, exist_ok=True)
@@ -598,7 +748,7 @@ def checked_db(cfg):
     c = connect(cfg.database, readonly=True)
     try:
         meta = dict(c.execute("SELECT key,value FROM meta"))
-        if meta.get("schema_version") != SCHEMA_VERSION or meta.get("algorithm") != cfg.algorithm:
+        if meta.get("schema_version") != SCHEMA_VERSION or meta.get("algorithms") != cfg.algorithm_key or meta.get("primary_algorithm") != cfg.primary_algorithm:
             raise ScanError("Database schema or hash algorithm does not match config")
         return c
     except BaseException:
@@ -611,7 +761,7 @@ def status(cfg):
         c.execute("BEGIN")
         for r in c.execute("SELECT * FROM drives ORDER BY name"):
             print(f"{r['name']}: {r['status']}; {r['visited']:,} entries, {r['hashed']:,} "
-                  f"new hashes, {r['reused']:,} cache hits, {human(r['read_bytes'])} read, "
+                  f"new hash sets, {r['reused']:,} cache hits, {human(r['read_bytes'])} read, "
                   f"{r['error_count']} errors")
             if r["updated"]:
                 print("  Last database checkpoint:", time.strftime("%Y-%m-%d %H:%M:%S %z",
@@ -619,8 +769,10 @@ def status(cfg):
             for e in c.execute("""SELECT path,stage,message FROM errors WHERE drive=? AND attempt=?
                                 ORDER BY time DESC LIMIT 5""", (r["name"], r["attempt"])):
                 print(f"  {display(e['path'])}: {e['stage']}: {e['message']}")
-        print("Cached inode hashes (including stale rows until a successful scan):",
+        print("Cached physical inodes (including stale rows until a successful scan):",
               c.execute("SELECT count(*) FROM inodes").fetchone()[0])
+        print("Stored digests:", c.execute("SELECT count(*) FROM hashes").fetchone()[0])
+        print("Algorithms:", cfg.algorithm_key, "; primary:", cfg.primary_algorithm)
 
 
 class UnionFind:
@@ -653,7 +805,31 @@ def analyze(cfg, min_shared_size):
                 or any(r["status"] != "complete" for r in drives)):
             raise ScanError("Analysis requires a complete error-free scan of all configured drives; "
                             "run status and resume scan --apply")
-        print(f"Content algorithm: {cfg.algorithm}. Values are from the last completed scan.")
+        if cfg.primary_algorithm in WEAK_HASHES:
+            raise ScanError("Duplicate analysis requires a strong hash (not just SHA-1 or MD5)")
+        # A complete scan must contain one digest per inode and configured
+        # algorithm. Reject contradictory secondary digests in primary groups.
+        for a in cfg.algorithms:
+            if c.execute("SELECT count(*) FROM hashes WHERE algorithm=?", (a,)).fetchone()[0] != \
+                    c.execute("SELECT count(*) FROM inodes").fetchone()[0]:
+                raise ScanError(f"Incomplete {a} index; rescan")
+        if len(cfg.algorithms) > 1:
+            conflict = c.execute("""
+                WITH repeated AS (
+                    SELECT size,digest FROM primary_content
+                    GROUP BY size,digest HAVING count(*)>1
+                )
+                SELECT h.algorithm FROM repeated r JOIN primary_content p
+                    ON p.size=r.size AND p.digest=r.digest
+                JOIN hashes h ON h.drive=p.drive AND h.inode=p.inode
+                GROUP BY r.size,r.digest,h.algorithm
+                HAVING count(DISTINCT h.digest)>1 LIMIT 1
+            """).fetchone()
+            if conflict:
+                raise ScanError(f"Conflicting {conflict[0]} digests in a {cfg.primary_algorithm} "
+                                "content group; investigate before deduplication")
+        print(f"Primary content algorithm: {cfg.primary_algorithm}. "
+              f"Indexed algorithms: {cfg.algorithm_key}. Values are from the last completed scan.")
         total = 0
         for r in drives:
             n, logical, allocated = c.execute("""SELECT count(*),coalesce(sum(size),0),
@@ -677,7 +853,7 @@ def analyze(cfg, min_shared_size):
             print(f"  Inodes with additional links outside scanned paths: {ext:,}")
         unique_n, unique_bytes, within, cross, groups, cross_groups = c.execute("""
             WITH g AS (SELECT size,digest,count(*) n,count(DISTINCT drive) d
-                       FROM inodes GROUP BY size,digest)
+                       FROM primary_content GROUP BY size,digest)
             SELECT count(*),coalesce(sum(size),0),coalesce(sum(size*(n-d)),0),
                    coalesce(sum(size*(d-1)),0),
                    coalesce(sum(n>1),0),coalesce(sum(d>1),0) FROM g
@@ -695,7 +871,7 @@ def analyze(cfg, min_shared_size):
         print(f"Top-level names present on multiple drives: {conflicts:,}")
         units = [(r[0], r[1]) for r in c.execute("SELECT drive,path FROM entries WHERE path=top")]
         uf = UnionFind(units)
-        rows = c.execute("""SELECT i.size,i.digest,e.drive,e.top FROM inodes i
+        rows = c.execute("""SELECT i.size,i.digest,e.drive,e.top FROM primary_content i
             JOIN entries e ON e.drive=i.drive AND e.inode=i.inode
             WHERE i.size>=? GROUP BY i.size,i.digest,e.drive,e.top
             ORDER BY i.size,i.digest,e.drive,e.top""", (min_shared_size,))
@@ -716,7 +892,7 @@ def analyze(cfg, min_shared_size):
         # Small content below the co-location threshold may be present in several
         # components; count it once per component (not once globally).
         weights = dict.fromkeys(components, 0)
-        rows = c.execute("""SELECT i.size,i.digest,e.drive,e.top FROM inodes i
+        rows = c.execute("""SELECT i.size,i.digest,e.drive,e.top FROM primary_content i
             JOIN entries e ON e.drive=i.drive AND e.inode=i.inode
             GROUP BY i.size,i.digest,e.drive,e.top
             ORDER BY i.size,i.digest,e.drive,e.top""")
@@ -730,6 +906,55 @@ def analyze(cfg, min_shared_size):
         print("No files were moved, linked, unlinked or deduplicated.")
 
 
+def lookup(cfg, specs, limit=None):
+    if limit is not None and limit <= 0:
+        raise ScanError("--limit must be positive")
+    requested = {}
+    for spec in specs:
+        a, d = parse_hash(spec)
+        if a not in cfg.algorithms:
+            raise ScanError(f"{a} is not indexed in this database")
+        if a in requested:
+            raise ScanError(f"Supply at most one digest per algorithm ({a})")
+        requested[a] = d
+    chosen = [a for a in HASH_PRIORITY if a in requested]
+    primary = chosen[0]
+    with contextlib.closing(checked_db(cfg)) as c:
+        c.execute("BEGIN")
+        if c.execute("SELECT count(*) FROM drives WHERE status<>'complete'").fetchone()[0]:
+            log("WARNING: scan incomplete; only committed paths observed in the latest attempt are searched")
+        if primary in WEAK_HASHES:
+            log("WARNING: weak-hash-only matches are candidates, not proof of identical content")
+        log(f"Lookup using {primary}" + ("; requiring agreement with " + ", ".join(chosen[1:])
+                                          if len(chosen)>1 else ""))
+        sql = """SELECT d.root,e.path,i.size,h.drive FROM hashes h
+            JOIN inodes i ON i.drive=h.drive AND i.inode=h.inode
+            JOIN entries e ON e.drive=h.drive AND e.inode=h.inode
+            JOIN drives d ON d.name=h.drive
+            WHERE h.algorithm=? AND h.digest=? AND e.kind='file'
+            AND e.seen=d.attempt AND d.status IN ('scanning','complete','incomplete')"""
+        params = [primary, requested[primary]]
+        for a in chosen[1:]:
+            sql += """ AND EXISTS(SELECT 1 FROM hashes x
+                        WHERE x.drive=h.drive AND x.inode=h.inode
+                        AND x.algorithm=? AND x.digest=?)"""
+            params.extend((a, requested[a]))
+        sql += " ORDER BY h.drive,e.path"
+        # Stream results; include aliases for each inode rather than one arbitrary path.
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit + 1)
+        n = 0
+        for r in c.execute(sql, params):
+            if limit is not None and n >= limit:
+                log(f"Showing first {limit} paths; omit --limit for all results")
+                break
+            full = os.path.join(os.fsencode(r["root"]), r["path"])
+            print(f"{r['drive']}\t{r['size']}\t{display(full)}")
+            n += 1
+        log(f"{n:,} indexed matching path(s); results are a database snapshot, not live verification")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", required=True, help="TOML configuration path")
@@ -739,6 +964,9 @@ def main(argv=None):
     g.add_argument("--apply", action="store_true", help="Set immutable flags and index content")
     g.add_argument("--dry-run", action="store_true", help="Preflight only (the default)")
     sub.add_parser("status", help="Read committed progress, safe during a scan")
+    lk = sub.add_parser("lookup", help="Find indexed file paths by one or more algorithm:hex digests")
+    lk.add_argument("hashes", nargs="+", metavar="ALGORITHM:HEX")
+    lk.add_argument("--limit", type=int, help="Limit returned physical file paths")
     an = sub.add_parser("analyze", help="Analyze a complete snapshot")
     an.add_argument("--min-shared-size", type=int, default=0,
                     help="Minimum bytes per content edge for connected components only")
@@ -749,6 +977,8 @@ def main(argv=None):
             return run_scan(cfg, args.apply)
         if args.command == "status":
             status(cfg)
+        elif args.command == "lookup":
+            lookup(cfg, args.hashes, args.limit)
         else:
             if args.min_shared_size < 0:
                 raise ScanError("--min-shared-size must be nonnegative")

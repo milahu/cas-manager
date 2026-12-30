@@ -1,2 +1,2 @@
-# Only needed when algorithm = "blake3" (the default).
+# Only necessary if algorithms includes "blake3-256" (default).
 blake3>=0.4.1,<2

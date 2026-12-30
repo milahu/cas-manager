@@ -49,14 +49,16 @@ class ScannerTests(unittest.TestCase):
         for d in drives:
             st = os.stat(d.root)
             self.volumes.append(cm.Volume(d, st.st_dev, st.st_ino, f"test:{st.st_ino}"))
-        self.cfg = cm.Config(str(self.base / "db.sqlite"), "sha256", 1, 60, 1, 100, drives)
+        self.cfg = cm.Config(str(self.base / "db.sqlite"), ("sha256", "sha1", "md5"),
+                             1, 60, 1, 100, drives)
+        self.factory = cm.get_hash_factory(self.cfg.algorithms)
         cm.initialize(self.cfg, self.volumes)
         self.flags = FakeFlags()
         self.calls = 0
 
     def hasher(self):
         self.calls += 1
-        return hashlib.sha256()
+        return self.factory()
 
     def worker(self, i, stop=None, hasher=None):
         v = self.volumes[i]
@@ -82,6 +84,7 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(self.calls, 3)  # 4 names, 3 physical inodes
         with self.db() as c:
             self.assertEqual(c.execute("SELECT count(*) FROM contents").fetchone()[0], 1)
+            self.assertEqual(c.execute("SELECT count(*) FROM hashes").fetchone()[0], 9)
             self.assertEqual(c.execute("SELECT count(*) FROM entries WHERE kind='file'").fetchone()[0], 4)
             self.assertEqual(c.execute("SELECT count(*) FROM entries WHERE kind='symlink'").fetchone()[0], 1)
             self.assertEqual(c.execute("SELECT count(*) FROM inodes WHERE (flags&16)=16").fetchone()[0], 3)
@@ -129,13 +132,14 @@ root, db = sys.argv[1:]
 st = os.stat(root)
 d = cm.Drive('a',root,root)
 v = cm.Volume(d,st.st_dev,st.st_ino,f'test:{st.st_ino}')
-cfg = cm.Config(db,'sha256',1,60,1,100,(d,))
+cfg = cm.Config(db,('sha256','sha1','md5'),1,60,1,100,(d,))
+base_factory = cm.get_hash_factory(cfg.algorithms)
 n = 0
 def factory():
     global n
     n += 1
     if n == 2: os._exit(99)
-    return hashlib.sha256()
+    return base_factory()
 cm.Worker(cfg,v,threading.Event(),FakeFlags(),factory,lambda _:v).run()
 """
         r = subprocess.run([sys.executable, "-c", child, str(self.a), self.cfg.database],
@@ -143,6 +147,7 @@ cm.Worker(cfg,v,threading.Event(),FakeFlags(),factory,lambda _:v).run()
         self.assertEqual(r.returncode, 99, r.stderr.decode())
         with self.db() as c:
             self.assertEqual(c.execute("SELECT count(*) FROM inodes").fetchone()[0], 1)
+            self.assertEqual(c.execute("SELECT count(*) FROM hashes").fetchone()[0], 3)
             self.assertEqual(c.execute("SELECT status FROM drives WHERE name='a'").fetchone()[0],
                              "scanning")
         # Simulate the persistent immutable flag across processes.
@@ -160,7 +165,7 @@ cm.Worker(cfg,v,threading.Event(),FakeFlags(),factory,lambda _:v).run()
         self.assertEqual(self.worker(0).run(), "complete")
         with self.db() as c:
             self.assertEqual([r[0] for r in c.execute("SELECT path FROM entries")], [b"new"])
-            self.assertEqual(c.execute("SELECT digest FROM inodes").fetchone()[0],
+            self.assertEqual(c.execute("SELECT digest FROM hashes WHERE algorithm='sha256'").fetchone()[0],
                              hashlib.sha256(b"new").digest())
 
     def test_immutable_failure_not_hashed_and_analysis_refuses(self):
@@ -235,6 +240,108 @@ cm.Worker(cfg,v,threading.Event(),FakeFlags(),factory,lambda _:v).run()
         with mock.patch.object(cm, "preflight", return_value=self.volumes):
             self.assertEqual(cm.run_scan(cfg, False), 0)
         self.assertFalse(Path(cfg.database).exists())
+
+    def test_parallel_hashes_one_read_per_chunk(self):
+        data = (b"example content\0" * 200000) + b"tail"
+        f = self.a / "big"
+        f.write_bytes(data)
+        os.link(f, self.a / "alias")
+        worker = self.worker(0)
+        self.assertEqual(worker.run(), "complete")
+        self.assertIsNotNone(worker.hash_pool)  # parallel branch exercised
+        self.assertEqual(worker.read_bytes, len(data))
+        self.assertEqual(self.calls, 1)
+        with self.db() as c:
+            digests = dict(c.execute("SELECT algorithm,digest FROM hashes"))
+            for a in self.cfg.algorithms:
+                self.assertEqual(digests[a], hashlib.new(a, data).digest())
+        self.assertEqual(self.worker(0).run(), "complete")
+        self.assertEqual(self.calls, 1)
+
+    def test_lookup_and_conflicting_weaker_hash(self):
+        for root in (self.a, self.b):
+            (root / "file").write_bytes(b"same")
+        os.link(self.a / "file", self.a / "alias")
+        self.assertEqual(self.worker(0).run(), "complete")
+        self.assertEqual(self.worker(1).run(), "complete")
+        h = hashlib.sha256(b"same").hexdigest()
+        md5 = hashlib.md5(b"same").hexdigest()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cm.lookup(self.cfg, [f"md5:{md5}", f"sha-256:{h}"])
+        self.assertEqual(len(out.getvalue().splitlines()), 3)
+        self.assertIn("alias", out.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cm.lookup(self.cfg, [f"sha256:{h}", "md5:" + "00"*16])
+        self.assertEqual(out.getvalue(), "")
+        with self.assertRaises(cm.ScanError):
+            cm.parse_hash(h)
+        with self.assertRaises(cm.ScanError):
+            cm.parse_hash("sha1:1234")
+        # Simulate a contradictory secondary digest; analysis must not silently
+        # report the inodes as identical just because the strongest matches.
+        with contextlib.closing(cm.connect(self.cfg.database)) as c:
+            c.execute("UPDATE hashes SET digest=? WHERE algorithm='md5' AND drive='a'",
+                      (bytes(16),))
+        with self.assertRaisesRegex(cm.ScanError, "Conflicting"):
+            cm.analyze(self.cfg, 0)
+
+    def test_comparison_policy(self):
+        a = {a: hashlib.new(a,b"abc").digest() for a in self.cfg.algorithms}
+        b = a.copy()
+        self.assertEqual(cm.compare_hashes(a,b), ("match","sha256"))
+        b["sha256"] = bytes(32)
+        self.assertEqual(cm.compare_hashes(a,b), ("mismatch","sha256"))
+        b["sha256"] = a["sha256"]
+        b["md5"] = bytes(16)
+        self.assertEqual(cm.compare_hashes(a,b), ("conflict","sha256"))
+        self.assertEqual(cm.compare_hashes(a,{"md5":a["md5"]}), ("candidate","md5"))
+        self.assertEqual(cm.compare_hashes(a,{"blake3-256":bytes(32)}), ("unknown",None))
+
+    def test_missing_hash_set_rehashes_and_orphan_hashes_pruned(self):
+        f = self.a / "file"
+        f.write_bytes(b"data")
+        self.assertEqual(self.worker(0).run(), "complete")
+        with contextlib.closing(cm.connect(self.cfg.database)) as c:
+            c.execute("DELETE FROM hashes WHERE algorithm='md5'")
+        self.assertEqual(self.worker(0).run(), "complete")
+        self.assertEqual(self.calls, 2)
+        f.unlink()
+        self.assertEqual(self.worker(0).run(), "complete")
+        with self.db() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM hashes").fetchone()[0], 0)
+
+    def test_algorithms_and_schema_validation(self):
+        self.assertEqual(cm.normalize_algorithms(["MD5","SHA-256","BLAKE3","SHA-1"]),
+                         ("sha256","blake3-256","sha1","md5"))
+        with self.assertRaises(cm.ScanError):
+            cm.normalize_algorithms(["sha256","SHA-256"])
+        with self.assertRaises(cm.ScanError):
+            cm.initialize(cm.dataclasses.replace(self.cfg, algorithms=("sha512",)), self.volumes)
+        # Old schema is simply rejected; no migration is attempted.
+        old = cm.dataclasses.replace(self.cfg, database=str(self.base / "old.sqlite"))
+        with contextlib.closing(cm.connect(old.database)) as c:
+            c.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+            c.execute("INSERT INTO meta VALUES('schema_version','1')")
+        with self.assertRaises(cm.ScanError):
+            cm.initialize(old,self.volumes)
+
+    def test_optional_stdlib_algorithms(self):
+        factories = cm.get_hash_factory(tuple(a for a in cm.HASH_PRIORITY if a!="blake3-256"))
+        for a,h in factories().items():
+            h.update(b"abc")
+            self.assertEqual(len(h.digest()),cm.HASH_LENGTHS[a])
+
+    def test_real_blake3_if_installed(self):
+        try:
+            import blake3
+        except ImportError:
+            self.skipTest("optional blake3 package unavailable")
+        h = cm.get_hash_factory(("blake3-256",))()["blake3-256"]
+        h.update(b"abc")
+        self.assertEqual(h.hexdigest(),
+                         "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85")
 
     def test_lock(self):
         with cm.scan_lock(self.cfg.database):

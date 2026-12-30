@@ -1,4 +1,4 @@
-# CAS manager — phase 1: scan and content index
+# CAS manager v0.2 — phase 1: multi-hash scan and content index
 
 Linux scanner for a content-addressed storage tree spread across multiple **physical**
 filesystems. The output is a persistent SQLite database useful for future
@@ -46,12 +46,21 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-BLAKE3 (32-byte digest) is the default. If you prefer a dependency-free option,
-change the configuration to `algorithm = "sha256"` before creating the database
-and run with `python3` directly. Do not mix algorithms in the same index. The test
-suite uses SHA-256, because the BLAKE3 package was not installed in the development
-environment. The production BLAKE3 implementation uses the external package's
-incremental hash interface.
+The default computes SHA-256, SHA-1, MD5, and BLAKE3-256 in one pass. If you
+prefer a dependency-free option, omit `blake3-256` from the `algorithms` array
+before creating the database and run with `python3` directly. All other supported
+algorithms are available through the standard library on a typical Python/OpenSSL
+build. All configured constructors are checked before any immutable flags change.
+
+**Fresh database only:** v0.2 uses a new schema. There is intentionally no
+migration or compatibility with v0.1. Choose a new database path. The set of
+algorithms is pinned for the lifetime of a v0.2 database; you can change the
+order, but adding or removing algorithms requires a fresh database and a
+new scan. Choose the desired list before your multi-day scan.
+
+The development environment lacked the BLAKE3 package, so its optional known
+test vector is skipped when unavailable. The remaining tests (including the
+parallel hashing tests) use standard-library algorithms.
 
 ## Configure
 
@@ -61,8 +70,9 @@ The root of a drive can be its mount point or a child directory within that moun
 
 ```toml
 [scanner]
-database = "/var/lib/cas-manager/index.sqlite3"
-algorithm = "blake3"
+database = "/var/lib/cas-manager/index-multihash.sqlite3"
+algorithms = ["sha256", "sha1", "md5", "blake3-256"]
+hash_workers = 2
 commit_files = 1000
 commit_seconds = 60
 chunk_mib = 8
@@ -85,10 +95,21 @@ root = "/mnt/hdd-b/btih"
   roots. `/var/lib/cas-manager/` is only an example: choose an actual SSD path.
   Keep the database and its sidecars on a local filesystem with correct SQLite
   locking/durability behavior.
-- One worker per configured filesystem; it streams content in 8 MiB blocks by
-  default. For rotational disks, one worker per independent HDD avoids unnecessary
-  competition from several simultaneous file reads. Do not configure multiple roots
-  on the same filesystem; the scanner refuses them.
+- One reader per configured filesystem; it streams content in 8 MiB blocks by
+  default. **A file is read once**, and the same bytes feed every configured
+  algorithm. Every complete hash set and corresponding inode/path data commit
+  atomically. No duplicated I/O from separate passes for separate algorithms.
+- `hash_workers` controls the maximum parallel CPU hashing threads per HDD.
+  With the default of 2 and two independent HDDs, up to 4 hashing threads may
+  work concurrently, in addition to the reader threads. With `hash_workers = 1`,
+  the reader updates all algorithms sequentially. For chunks smaller than 256 KiB,
+  the scanner automatically uses sequential updates to avoid thread overhead.
+  Hash objects are independent and every algorithm finishes its previous chunk
+  before the next chunk is read. BLAKE3 uses a single internal thread to avoid
+  oversubscription. Try 1, 2, and 4 workers on a small sample of representative
+  files and compare throughput; actual benefits depend on CPU, hash algorithms,
+  disk speed and file sizes. Use one configured root per distinct filesystem
+  (ideally one filesystem per HDD).
 - Use `findmnt -o TARGET,SOURCE,FSTYPE,UUID` to identify the actual mount points.
   Optional `uuid` values provide an extra check via util-linux `findmnt`. Configure
   them before the first run if possible. Independently, the index pins the
@@ -105,6 +126,51 @@ root = "/mnt/hdd-b/btih"
 - `max_errors` is per drive; failed entries are recorded, not silently trusted.
   A drive finishes as incomplete if any errors occurred. The scan exits nonzero
   if any drive is incomplete.
+
+## Hash algorithms and matching policy
+
+Supported canonical names (hyphenated SHA aliases, e.g. `sha-256`, are accepted;
+`blake3` is an alias for `blake3-256`):
+
+| Algorithm | Digest bytes | Default | Role |
+|---|---:|:---:|---|
+| sha256 | 32 | yes | Strong, default primary |
+| sha1 | 20 | yes | Legacy lookup only |
+| md5 | 16 | yes | Legacy lookup only |
+| blake3-256 | 32 | yes | Strong |
+| sha512 | 64 | optional | Strong |
+| sha384 | 48 | optional | Strong |
+| sha3-256 | 32 | optional | Strong |
+| sha3-512 | 64 | optional | Strong |
+| blake2b-256 | 32 | optional | Strong |
+| blake2b-512 | 64 | optional | Strong |
+
+All are hashes of entire regular-file contents, not BitTorrent info hashes or
+piece hashes. Digests are stored in binary rather than hexadecimal text.
+The default four require 100 raw digest bytes per distinct physical inode
+(plus SQLite record and index overhead), not per hardlink alias.
+
+The selected primary algorithm is determined by this fixed strongest-first
+precedence (independent of config list order):
+
+```text
+sha3-512 > sha512 > blake2b-512 > sha384 > sha3-256 > sha256
+         > blake3-256 > blake2b-256 > sha1 > md5
+```
+
+This is a deterministic policy within strength classes, not a claim that
+SHA-256 is intrinsically more secure than BLAKE3-256. For the default list,
+SHA-256 is primary. A file comparison first checks size, then the strongest
+shared algorithm; it must not fall back to weaker matching hashes when a
+stronger hash disagrees. If the strongest matches but a secondary shared hash
+disagrees, the result is a conflict, not a confirmed match. A match involving
+only MD5/SHA-1 is a candidate, not enough to deduplicate. The reusable
+`compare_hashes` helper implements this policy for canonical-name/raw-digest
+maps. It does not check file sizes itself (the caller must check size first).
+The global analysis groups by (size, primary digest) and refuses weak-only
+configurations or inconsistent secondary digests within primary groups.
+Actual file replacement in a future phase must still byte-verify content.
+MD5/SHA-1 are included for legacy identifiers, not security.
 
 ## Run
 
@@ -164,7 +230,8 @@ file contents again. It also recognizes hardlinks on a filesystem and hashes
 each matching physical inode just once, even if it has many names. Each
 successful scan also works as an incremental scan when new files are added.
 
-A partly hashed file is **not** saved as a valid digest. It may have to be hashed
+A partly hashed file is **not** saved as a valid digest. All configured digests
+for a file must be complete before they are stored together. It may have to be hashed
 again from byte zero, and it remains immutable if +i was set. Very large single
 files are therefore the unit of rework; no serialization of partial hash state.
 If the process crashes, at most the uncommitted completed entries and the active
@@ -179,6 +246,34 @@ cache can prove against deliberate privileged tampering or storage corruption.
 Do not reset timestamps manually or replace filesystems behind the scanner.
 A new scan obtains a new generation ID per drive; only paths observed in an
 error-free full traversal are kept as the current inventory.
+
+## Find files by hash
+
+The `lookup` command queries an indexed digest without rereading the file.
+Supply the algorithm explicitly; SHA-256 and BLAKE3-256 share the same digest
+length, so guessing the algorithm from the number of characters is ambiguous.
+
+```bash
+# Example: find the SHA-256 of the three bytes "abc"
+sudo .venv/bin/python cas_manager.py --config cas-manager.toml lookup \
+  sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+
+# Legacy MD5 search: candidates, not proof of content identity
+sudo .venv/bin/python cas_manager.py --config cas-manager.toml lookup \
+  md5:900150983cd24fb0d6963f7d28e17f72
+
+# Multiple known hashes: strongest drives the lookup, all must agree
+sudo .venv/bin/python cas_manager.py --config cas-manager.toml lookup \
+  md5:900150983cd24fb0d6963f7d28e17f72 \
+  sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+```
+
+Every regular-file alias matching the supplied hash(es) is returned, with its
+physical drive, size in bytes and escaped absolute physical path. Use
+`--limit N` to cap the result count. Lookup is also available during scanning
+but only includes committed paths observed in the latest attempt; it warns if
+any drive is incomplete. It is an index lookup, not live verification that a
+path still exists or that the file has not changed since scanning.
 
 ## Analyze after all drives have completed
 
@@ -223,22 +318,27 @@ only if a regular-file name is directly under a configured root. Other unusual
 objects are indexed as special entries and never opened for content. Deep trees
 requiring more descriptors than the OS allows will error rather than skip silently.
 
-## Index structure (schema version 1)
+## Index structure (schema version 2)
 
-- `meta`: schema version and hash algorithm.
+- `meta`: schema version, configured algorithm set and primary content algorithm.
 - `drives`: named filesystem, mount/root, stable identity guard, last attempt,
   status, counters, capacity/free/available bytes at completion.
 - `inodes`: one record per (drive, inode). Size, allocated 512-byte block count,
-  link count, mode, UID/GID, timestamps (ns), flags and full 32-byte digest.
+  link count, mode, UID/GID, timestamps (ns) and flags.
   Device and filesystem identity are stored at the drive level; inode numbers
   are decimal strings so even unsigned 64-bit inode numbers fit.
+- `hashes`: one full binary digest per (drive, inode, algorithm), with an
+  index on (algorithm, digest) for fast lookup and a cascading foreign key to
+  the inode. All digests in an inode's configured hash set commit atomically.
+- `primary_content`: view of (drive, inode, size, digest) using the
+  strongest configured algorithm for duplicate analysis.
 - `entries`: one record per physical relative path; drive, top-level object,
   entry kind, regular-file inode reference (if applicable), symlink target
   (when applicable), mode, owner/group, timestamps and last-seen generation.
   Paths and targets are **SQLite BLOBs**, preserving arbitrary Linux filenames;
   use `os.fsdecode()` when consuming them from Python. They are relative to the
   configured physical root, not `/cas/btih`.
-- `contents`: view of distinct (size, digest) pairs across inodes.
+- `contents`: view of distinct (size, primary digest) pairs across inodes.
 - `errors`: error history with drive, generation, relative path, stage and time.
 
 A committed cache record can outlive a failed scan and be reused. Until all
@@ -251,7 +351,7 @@ Example SQL against a complete DB to inspect cross-drive content:
 ```sql
 SELECT size, hex(digest) AS content_hash, count(*) AS inode_count,
        count(DISTINCT drive) AS drive_count
-FROM inodes
+FROM primary_content
 GROUP BY size, digest
 HAVING count(DISTINCT drive) > 1
 ORDER BY size DESC
@@ -274,4 +374,7 @@ in-memory fake immutable flag backend; they never set or clear real flags. The
 suite covers same- and cross-drive duplication, external links, restart/cache
 reuse, abrupt process exit, time-based commits, concurrent SQLite writers,
 immutable failures, stale-row reconciliation, non-UTF-8 names, symlinks, FIFO
-handling, filesystem identity checks, scan locking, and non-mutating dry-run.
+handling, filesystem identity checks, scan locking, and non-mutating dry-run. New tests include parallel multi-algorithm hashing
+with one content read, atomic hash sets after a hard crash, digest lookup and
+strong-hash conflict handling, missing-hash recovery, cascading stale digest
+cleanup and rejection (not migration) of a v0.1 database.
