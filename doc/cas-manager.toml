@@ -1,0 +1,20 @@
+# Edit ALL paths before use. Scan physical HDD directories, not /cas/btih symlinks.
+[scanner]
+database = "/var/lib/cas-manager/index.sqlite3"  # preferably on SSD, outside scanned roots
+algorithm = "blake3"                           # or "sha256" (stdlib, no pip dependency)
+commit_files = 1000                             # per worker, whichever limit is reached first
+commit_seconds = 60
+chunk_mib = 8
+max_errors = 100                               # stop a drive after this many errors
+
+[[drives]]
+name = "hdd-a"
+mount = "/mnt/hdd-a"                           # actual mount point, must be mounted
+root = "/mnt/hdd-a/btih"
+# uuid = "your-filesystem-uuid"                # optional but strongly recommended
+
+[[drives]]
+name = "hdd-b"
+mount = "/mnt/hdd-b"
+root = "/mnt/hdd-b/btih"
+# uuid = "your-filesystem-uuid"
