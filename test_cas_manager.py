@@ -14,6 +14,81 @@ import unittest
 import cas_manager as cm
 
 
+def reference_btrh(data):
+    """Reference algorithm supplied by user, using full leaf list + zero padding."""
+    import math
+    leaves = [hashlib.sha256(data[i:i+16384]).digest()
+              for i in range(0, len(data), 16384)]
+    if not leaves:
+        return None  # BEP 52 has no pieces root for empty files.
+    leaves += [bytes(32)] * (2**math.ceil(math.log2(len(leaves))) - len(leaves))
+    while len(leaves) != 1:
+        leaves = [hashlib.sha256(leaves[i] + leaves[i+1]).digest()
+                  for i in range(0, len(leaves), 2)]
+    return leaves[0]
+
+
+class BitTorrentRootTests(unittest.TestCase):
+    def test_reference_leaf_boundary_cases(self):
+        import random
+        rng = random.Random(1837)
+        block = cm.BitTorrentRoot.block_size
+        sizes = [0, 1, 31, 32, 64, block-1, block, block+1]
+        sizes += [n * block + d for n in (2,3,4,5,7,8,9,15,16,17,31,32,33,65)
+                  for d in (-1, 0, 1)]
+        for size in sizes:
+            with self.subTest(size=size):
+                data = rng.randbytes(size)
+                h = cm.BitTorrentRoot()
+                h.update(data)
+                self.assertEqual(h.digest(), reference_btrh(data))
+                self.assertEqual(h.digest(), reference_btrh(data))
+                self.assertLessEqual(len(h._frontier), (size//block).bit_length())
+                self.assertLess(len(h._tail), block)
+
+    def test_random_fragmented_updates_and_snapshot(self):
+        import random
+        rng = random.Random(4829)
+        data = rng.randbytes(77*16384+133)
+        h = cm.BitTorrentRoot()
+        pos = 0
+        while pos < len(data):
+            size = rng.randint(1, 35000)
+            h.update(memoryview(data)[pos:pos+size])
+            pos += size
+            if rng.randrange(8) == 0:
+                self.assertEqual(h.digest(), reference_btrh(data[:pos]))
+        self.assertEqual(h.digest(), reference_btrh(data))
+        h.update(b"extra")
+        self.assertEqual(h.hexdigest(), reference_btrh(data+b"extra").hex())
+
+    def test_single_leaf_root_is_plain_sha256(self):
+        h = cm.BitTorrentRoot()
+        self.assertIsNone(h.digest())
+        h.update(b"abc")
+        self.assertEqual(h.hexdigest(), hashlib.sha256(b"abc").hexdigest())
+
+    def test_padding_uses_raw_zero_leaf(self):
+        chunks = [b"a"*16384, b"b"*16384, b"c"]
+        leaves = [hashlib.sha256(x).digest() for x in chunks]
+        expected = hashlib.sha256(
+            hashlib.sha256(leaves[0]+leaves[1]).digest()
+            + hashlib.sha256(leaves[2]+bytes(32)).digest()).digest()
+        h = cm.BitTorrentRoot()
+        for x in chunks:
+            h.update(x)
+        self.assertEqual(h.digest(), expected)
+
+    def test_large_padding_is_logarithmic(self):
+        # 513 leaves require 511 zero leaves in the reference implementation.
+        h = cm.BitTorrentRoot()
+        block = b"z"*16384
+        for _ in range(513):
+            h.update(block)
+        self.assertLessEqual(len(h._frontier), 10)
+        self.assertEqual(h.digest(), reference_btrh(block*513))
+
+
 class FakeFlags:
     def __init__(self):
         self.map = {}
@@ -342,6 +417,81 @@ cm.Worker(cfg,v,threading.Event(),FakeFlags(),factory,lambda _:v).run()
         h.update(b"abc")
         self.assertEqual(h.hexdigest(),
                          "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85")
+
+    def use_btrh_config(self, algorithms):
+        self.cfg = cm.dataclasses.replace(self.cfg, algorithms=algorithms,
+                 database=str(self.base / "btrh.sqlite"))
+        cm.initialize(self.cfg, self.volumes)
+        self.factory = cm.get_hash_factory(algorithms)
+
+    def test_btrh_in_complete_hash_set_and_resume(self):
+        self.use_btrh_config(("sha256","btrh","md5"))
+        data = bytes(range(251))*5000 + b"tail"
+        f = self.a / "file"
+        f.write_bytes(data)
+        os.link(f,self.a / "alias")
+        (self.a / "empty").touch()
+        (self.b / "copy").write_bytes(data)
+        (self.b / "empty").touch()
+        w = self.worker(0)
+        self.assertEqual(w.run(), "complete")
+        self.assertEqual(w.read_bytes, len(data))
+        self.assertIsNotNone(w.hash_pool)
+        self.assertEqual(self.worker(1).run(), "complete")
+        with self.db() as c:
+            rows = c.execute("""SELECT i.size,h.algorithm,h.digest
+                FROM hashes h JOIN inodes i ON i.drive=h.drive AND i.inode=h.inode
+                WHERE h.algorithm='btrh' ORDER BY i.size""").fetchall()
+            self.assertEqual([(r[0],r[2]) for r in rows],
+                             [(0,None),(0,None),(len(data),reference_btrh(data)),
+                              (len(data),reference_btrh(data))])
+            self.assertEqual(c.execute("SELECT count(*) FROM hashes").fetchone()[0],12)
+        self.assertEqual(self.worker(0).run(), "complete")
+        self.assertEqual(self.worker(1).run(), "complete")
+        self.assertEqual(self.calls, 4)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cm.lookup(self.cfg, ["btrh:"+reference_btrh(data).hex()], size=len(data))
+        self.assertEqual(len(out.getvalue().splitlines()),3)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cm.analyze(self.cfg,0)
+
+    def test_btrh_primary_empty_and_cross_size_collision(self):
+        self.use_btrh_config(("btrh",))
+        # A two-leaf root can equal the root of a distinct 64-byte file whose
+        # bytes are the two leaf digests. The metadata size disambiguates it.
+        data = b"x"*16384+b"y"
+        short = hashlib.sha256(data[:16384]).digest()+hashlib.sha256(data[16384:]).digest()
+        self.assertEqual(reference_btrh(data),reference_btrh(short))
+        (self.a / "long").write_bytes(data)
+        (self.a / "empty").touch()
+        (self.b / "short").write_bytes(short)
+        (self.b / "empty").touch()
+        self.assertEqual(self.worker(0).run(), "complete")
+        self.assertEqual(self.worker(1).run(), "complete")
+        with self.db() as c:
+            # Empty files form one zero-byte content group; different-size
+            # equal roots form separate groups.
+            self.assertEqual(c.execute("SELECT count(*) FROM contents").fetchone()[0],3)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cm.analyze(self.cfg,0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cm.lookup(self.cfg, ["btrh:"+reference_btrh(data).hex()],size=len(data))
+        self.assertIn("long",out.getvalue())
+        self.assertNotIn("short",out.getvalue())
+        self.assertEqual(len(out.getvalue().splitlines()),1)
+
+    def test_btrh_aliases_and_nullable_comparator(self):
+        self.assertEqual(cm.canonical_algorithm("bittorrent-v2-root"),"btrh")
+        self.assertEqual(cm.canonical_algorithm("bt2"),"btrh")
+        empty_sha = hashlib.sha256(b"").digest()
+        self.assertEqual(cm.compare_hashes({"sha256":empty_sha,"btrh":None},
+                                           {"sha256":empty_sha,"btrh":None}),
+                         ("match","sha256"))
+        self.assertEqual(cm.compare_hashes({"btrh":None},{"btrh":None}),("unknown",None))
+        with self.assertRaises(cm.ScanError):
+            cm.compare_hashes({"btrh":None},{"btrh":bytes(32)})
 
     def test_lock(self):
         with cm.scan_lock(self.cfg.database):

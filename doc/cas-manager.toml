@@ -1,7 +1,8 @@
 # Edit ALL paths before use. Scan physical HDD directories, not /cas/btih symlinks.
 [scanner]
-database = "/var/lib/cas-manager/index-multihash.sqlite3"  # preferably on SSD, outside scanned roots
-algorithms = ["sha256", "sha1", "md5", "blake3-256"]
+database = "/var/lib/cas-manager/index-btrh.sqlite3"  # preferably on SSD, outside scanned roots
+algorithms = ["sha256", "sha1", "md5", "blake3-256", "btrh"]
+# btrh = BEP 52 BitTorrent v2 pieces root; empty files have no root.
 # Optional: "sha512", "sha384", "sha3-256", "sha3-512", "blake2b-256", "blake2b-512"
 # Choose the list before starting; a changed list requires a fresh index.
 hash_workers = 2                               # CPU hashing threads per HDD (1 = sequential)

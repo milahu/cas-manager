@@ -1,4 +1,4 @@
-# CAS manager v0.2 — phase 1: multi-hash scan and content index
+# CAS manager v0.3 — phase 1: multi-hash scan and content index
 
 Linux scanner for a content-addressed storage tree spread across multiple **physical**
 filesystems. The output is a persistent SQLite database useful for future
@@ -46,15 +46,15 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-The default computes SHA-256, SHA-1, MD5, and BLAKE3-256 in one pass. If you
+The default computes SHA-256, SHA-1, MD5, BLAKE3-256, and the BitTorrent v2 Merkle root (BTRH) in one pass. If you
 prefer a dependency-free option, omit `blake3-256` from the `algorithms` array
 before creating the database and run with `python3` directly. All other supported
 algorithms are available through the standard library on a typical Python/OpenSSL
 build. All configured constructors are checked before any immutable flags change.
 
-**Fresh database only:** v0.2 uses a new schema. There is intentionally no
-migration or compatibility with v0.1. Choose a new database path. The set of
-algorithms is pinned for the lifetime of a v0.2 database; you can change the
+**Fresh database only:** v0.3 uses schema version 3. There is intentionally no
+migration or compatibility with v0.1 or v0.2. Choose a new database path. The set of
+algorithms is pinned for the lifetime of a v0.3 database; you can change the
 order, but adding or removing algorithms requires a fresh database and a
 new scan. Choose the desired list before your multi-day scan.
 
@@ -70,8 +70,8 @@ The root of a drive can be its mount point or a child directory within that moun
 
 ```toml
 [scanner]
-database = "/var/lib/cas-manager/index-multihash.sqlite3"
-algorithms = ["sha256", "sha1", "md5", "blake3-256"]
+database = "/var/lib/cas-manager/index-btrh.sqlite3"
+algorithms = ["sha256", "sha1", "md5", "blake3-256", "btrh"]
 hash_workers = 2
 commit_files = 1000
 commit_seconds = 60
@@ -130,7 +130,8 @@ root = "/mnt/hdd-b/btih"
 ## Hash algorithms and matching policy
 
 Supported canonical names (hyphenated SHA aliases, e.g. `sha-256`, are accepted;
-`blake3` is an alias for `blake3-256`):
+`blake3` is an alias for `blake3-256`; `bt2`, `bittorrent-v2-root` and
+`pieces-root` are aliases for `btrh`):
 
 | Algorithm | Digest bytes | Default | Role |
 |---|---:|:---:|---|
@@ -138,6 +139,7 @@ Supported canonical names (hyphenated SHA aliases, e.g. `sha-256`, are accepted;
 | sha1 | 20 | yes | Legacy lookup only |
 | md5 | 16 | yes | Legacy lookup only |
 | blake3-256 | 32 | yes | Strong |
+| btrh | 32 (non-empty files) | yes | BitTorrent v2 file root; compare with size |
 | sha512 | 64 | optional | Strong |
 | sha384 | 48 | optional | Strong |
 | sha3-256 | 32 | optional | Strong |
@@ -145,32 +147,74 @@ Supported canonical names (hyphenated SHA aliases, e.g. `sha-256`, are accepted;
 | blake2b-256 | 32 | optional | Strong |
 | blake2b-512 | 64 | optional | Strong |
 
-All are hashes of entire regular-file contents, not BitTorrent info hashes or
-piece hashes. Digests are stored in binary rather than hexadecimal text.
-The default four require 100 raw digest bytes per distinct physical inode
-(plus SQLite record and index overhead), not per hardlink alias.
+All identify entire regular-file contents, not BitTorrent info hashes.
+`btrh` specifically is the BitTorrent v2 Merkle root of the file, the
+`pieces root` value in the file tree. Digests are stored in binary rather
+than hexadecimal text. The default five require 132 raw digest bytes per
+non-empty distinct physical inode (100 bytes for empty files), plus SQLite
+record and index overhead, not per hardlink alias.
 
 The selected primary algorithm is determined by this fixed strongest-first
 precedence (independent of config list order):
 
 ```text
 sha3-512 > sha512 > blake2b-512 > sha384 > sha3-256 > sha256
-         > blake3-256 > blake2b-256 > sha1 > md5
+         > blake3-256 > blake2b-256 > btrh > sha1 > md5
 ```
 
 This is a deterministic policy within strength classes, not a claim that
 SHA-256 is intrinsically more secure than BLAKE3-256. For the default list,
-SHA-256 is primary. A file comparison first checks size, then the strongest
+SHA-256 is primary. BTRH is ranked after ordinary strong digests because it
+has a tree structure without domain separation between leaf and internal-node
+hashing. Size is essential when comparing BTRH; the same digest can correspond
+to different-size files without a cryptographic SHA-256 collision. A file comparison first checks size, then the strongest
 shared algorithm; it must not fall back to weaker matching hashes when a
 stronger hash disagrees. If the strongest matches but a secondary shared hash
 disagrees, the result is a conflict, not a confirmed match. A match involving
 only MD5/SHA-1 is a candidate, not enough to deduplicate. The reusable
 `compare_hashes` helper implements this policy for canonical-name/raw-digest
 maps. It does not check file sizes itself (the caller must check size first).
+An empty-file BTRH marker (`None`) supplies no digest for the comparator;
+ordinary hashes can still be compared for empty files.
 The global analysis groups by (size, primary digest) and refuses weak-only
 configurations or inconsistent secondary digests within primary groups.
 Actual file replacement in a future phase must still byte-verify content.
 MD5/SHA-1 are included for legacy identifiers, not security.
+
+## BitTorrent v2 Merkle root
+
+The `btrh` implementation follows [BEP 52](https://www.bittorrent.org/beps/bep_0052.html)
+and the supplied [btrhsum.py](https://github.com/milahu/bittorrent-v2-merkle-root-hash-py/blob/main/btrhsum.py)
+reference implementation for non-empty files:
+
+1. Split a file into 16 KiB leaves (the last leaf may be shorter).
+2. Hash each actual leaf using SHA-256.
+3. Pad the leaf count to the next power of two using raw 32-byte zero values
+   (not the SHA-256 of zero data).
+4. Hash each ordered pair of child hashes using SHA-256, until one root remains.
+
+The scanner feeds the BTRH implementation the same file chunks that it feeds
+the ordinary hashing algorithms. It handles arbitrary chunk boundaries, and
+does not read the file again. A binary-carry frontier retains at most one
+complete subtree per tree height. Padding is performed using precomputed
+perfect zero subtrees, without generating a potentially huge padding list.
+
+This reduces auxiliary memory from O(file size / 16 KiB) leaf hashes to
+O(log(file size / 16 KiB)) frontier nodes plus a partial 16 KiB leaf. For a
+1 TiB file, a full list contains 67,108,864 leaf hashes (2 GiB of digest bytes
+alone, before Python object/list overhead). The streaming frontier has at
+most 27 levels, plus the small partial-leaf buffer; the scanner's normal shared
+read buffer is separate. CPU work still includes the actual leaf and
+internal-node hashing, so throughput depends on hardware and algorithms.
+No additional dependency is required.
+
+**Empty files:** BEP 52 defines no pieces root for a zero-length file.
+A BTRH-enabled scan records a SQL NULL in that file's BTRH row, rather than
+inventing a zero root or failing the scan. Normal hashes such as SHA-256 are
+still computed. NULL is a completed not-applicable hash marker, not a missing
+hash set; cache reuse and analysis handle it explicitly. If BTRH is the only
+configured hash, empty files still form a distinct zero-byte group by size,
+but have no searchable BTRH digest.
 
 ## Run
 
@@ -250,8 +294,9 @@ error-free full traversal are kept as the current inventory.
 ## Find files by hash
 
 The `lookup` command queries an indexed digest without rereading the file.
-Supply the algorithm explicitly; SHA-256 and BLAKE3-256 share the same digest
-length, so guessing the algorithm from the number of characters is ambiguous.
+Supply the algorithm explicitly; SHA-256, BLAKE3-256 and BTRH share the same
+digest length, so guessing the algorithm from the number of characters is
+ambiguous.
 
 ```bash
 # Example: find the SHA-256 of the three bytes "abc"
@@ -267,6 +312,21 @@ sudo .venv/bin/python cas_manager.py --config cas-manager.toml lookup \
   md5:900150983cd24fb0d6963f7d28e17f72 \
   sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
 ```
+
+Search for a BitTorrent v2 file root (here the three-byte file "abc", which
+has one leaf and therefore the same root as its plain SHA-256):
+
+```bash
+sudo .venv/bin/python cas_manager.py --config cas-manager.toml lookup \
+  btrh:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad \
+  --size 3
+```
+
+The optional `--size` filter checks exact file length in bytes against the
+index. It is particularly important for BTRH: for example, a 64-byte file
+containing the two leaf digests of a larger two-leaf file has the same root
+as that larger file. Use the `length` value from the BitTorrent v2 file tree.
+A root alone can return candidates of several sizes.
 
 Every regular-file alias matching the supplied hash(es) is returned, with its
 physical drive, size in bytes and escaped absolute physical path. Use
@@ -318,7 +378,7 @@ only if a regular-file name is directly under a configured root. Other unusual
 objects are indexed as special entries and never opened for content. Deep trees
 requiring more descriptors than the OS allows will error rather than skip silently.
 
-## Index structure (schema version 2)
+## Index structure (schema version 3)
 
 - `meta`: schema version, configured algorithm set and primary content algorithm.
 - `drives`: named filesystem, mount/root, stable identity guard, last attempt,
@@ -330,8 +390,11 @@ requiring more descriptors than the OS allows will error rather than skip silent
 - `hashes`: one full binary digest per (drive, inode, algorithm), with an
   index on (algorithm, digest) for fast lookup and a cascading foreign key to
   the inode. All digests in an inode's configured hash set commit atomically.
+  For zero-byte files the `btrh` row has a SQL NULL digest (BEP 52 has no
+  pieces root). All other digest values are binary BLOBs.
 - `primary_content`: view of (drive, inode, size, digest) using the
-  strongest configured algorithm for duplicate analysis.
+  strongest configured algorithm for duplicate analysis. When BTRH is primary,
+  the empty-file digest is NULL and all content groups include exact file size.
 - `entries`: one record per physical relative path; drive, top-level object,
   entry kind, regular-file inode reference (if applicable), symlink target
   (when applicable), mode, owner/group, timestamps and last-seen generation.
@@ -377,4 +440,8 @@ immutable failures, stale-row reconciliation, non-UTF-8 names, symlinks, FIFO
 handling, filesystem identity checks, scan locking, and non-mutating dry-run. New tests include parallel multi-algorithm hashing
 with one content read, atomic hash sets after a hard crash, digest lookup and
 strong-hash conflict handling, missing-hash recovery, cascading stale digest
-cleanup and rejection (not migration) of a v0.1 database.
+cleanup and rejection (not migration) of an older database. BTRH tests compare
+against the supplied reference tree implementation over many boundary sizes,
+fragmented incremental updates, partial leaves and zero padding. They also
+cover empty-file NULL markers, parallel hash-set commits and resume, and a
+constructed cross-size root match disambiguated by `lookup --size`.

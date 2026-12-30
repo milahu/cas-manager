@@ -24,7 +24,7 @@ import time
 import tomllib
 import uuid
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 IMMUTABLE = 0x10
 # Linux asm-generic _IOR/_IOW('f', nr, long). Kernel reads/writes an int.
 LONG_SIZE = struct.calcsize("@l")
@@ -41,11 +41,11 @@ PRINT_LOCK = threading.Lock()
 HASH_LENGTHS = {
     "sha3-512": 64, "sha512": 64, "blake2b-512": 64,
     "sha384": 48, "sha3-256": 32, "sha256": 32,
-    "blake3-256": 32, "blake2b-256": 32, "sha1": 20, "md5": 16,
+    "blake3-256": 32, "blake2b-256": 32, "btrh": 32, "sha1": 20, "md5": 16,
 }
 HASH_PRIORITY = tuple(HASH_LENGTHS)
 WEAK_HASHES = {"sha1", "md5"}
-DEFAULT_ALGORITHMS = ("sha256", "sha1", "md5", "blake3-256")
+DEFAULT_ALGORITHMS = ("sha256", "sha1", "md5", "blake3-256", "btrh")
 PARALLEL_MIN_BYTES = 256 * 1024
 
 
@@ -127,7 +127,7 @@ def load_config(path):
     drives = tuple(Drive(d["name"], abs_path(d["root"]), abs_path(d["mount"]),
                          d.get("uuid")) for d in data["drives"])
     if "algorithm" in s:
-        raise ScanError('Use algorithms = ["sha256", "sha1", "md5", "blake3-256"], not algorithm')
+        raise ScanError('Use algorithms = ["sha256", "sha1", "md5", "blake3-256", "btrh"], not algorithm')
     algorithms = normalize_algorithms(s.get("algorithms", list(DEFAULT_ALGORITHMS)))
     cfg = Config(abs_path(s["database"]), algorithms,
                  s.get("commit_files", 1000), s.get("commit_seconds", 60),
@@ -196,6 +196,10 @@ def canonical_algorithm(name):
     key = re.sub(r"[-_]", "", name.lower())
     aliases = {re.sub(r"[-_]", "", a): a for a in HASH_PRIORITY}
     aliases["blake3"] = "blake3-256"
+    for alias in ("btrh256", "bt2", "bt2root", "bt2roothash", "btv2root",
+                  "bittorrentv2root", "bittorrentroothash", "bittorrentv2roothash",
+                  "bittorrentv2merkleroot", "piecesroot"):
+        aliases[alias] = "btrh"
     try:
         return aliases[key]
     except KeyError:
@@ -211,7 +215,103 @@ def normalize_algorithms(names):
     return tuple(a for a in HASH_PRIORITY if a in normalized)
 
 
+class BitTorrentRoot:
+    """Incremental BEP 52 file Merkle root (not the torrent info hash).
+
+    The frontier contains at most one complete subtree per height. A binary
+    carry combines adjacent subtrees in left-to-right order as leaves arrive.
+    Zero-leaf padding uses perfect zero subtrees, without materializing leaves.
+    Space is O(log(number of leaves)) plus a partial 16 KiB block.
+    Empty files have no pieces root: digest() returns None for zero bytes.
+    """
+    block_size = 16 * 1024
+    digest_size = 32
+    name = "btrh"
+
+    def __init__(self):
+        self._frontier = []
+        self._leaves = 0
+        self._tail = bytearray()
+
+    @staticmethod
+    def _push(frontier, node, height=0):
+        while height < len(frontier) and frontier[height] is not None:
+            node = hashlib.sha256(frontier[height] + node).digest()
+            frontier[height] = None
+            height += 1
+        if height >= len(frontier):
+            frontier.extend([None] * (height + 1 - len(frontier)))
+        frontier[height] = node
+
+    def _leaf(self, chunk):
+        self._push(self._frontier, hashlib.sha256(chunk).digest())
+        self._leaves += 1
+
+    def update(self, data):
+        # The scanner shares each read buffer with all algorithms. Views avoid
+        # copying full 16 KiB leaves; only a trailing partial leaf is copied.
+        chunk = memoryview(data).cast("B")
+        if not len(chunk):
+            return
+        if self._tail:
+            needed = self.block_size - len(self._tail)
+            if len(chunk) < needed:
+                self._tail.extend(chunk)
+                return
+            self._tail.extend(chunk[:needed])
+            self._leaf(self._tail)
+            self._tail.clear()
+            chunk = chunk[needed:]
+        end = len(chunk) - (len(chunk) % self.block_size)
+        for offset in range(0, end, self.block_size):
+            self._leaf(chunk[offset:offset + self.block_size])
+        self._tail.extend(chunk[end:])
+
+    def digest(self):
+        # Like hashlib, digest() is a non-destructive snapshot. Finalize a
+        # copied frontier so updates can continue after querying the digest.
+        frontier = self._frontier.copy()
+        n = self._leaves
+        if self._tail:
+            self._push(frontier, hashlib.sha256(self._tail).digest())
+            n += 1
+        if n == 0:
+            return None
+        target = 1 << (n - 1).bit_length()
+        # Padded leaves are raw 32-byte zero values, NOT SHA256(zero data).
+        # Subtree k is a perfect tree of 2**k such leaves.
+        zero = [bytes(32)]
+        while n < target:
+            # Append a perfectly aligned right-hand zero subtree. This merges
+            # the same way as adding each missing zero leaf individually.
+            height = (n & -n).bit_length() - 1
+            while len(zero) <= height:
+                zero.append(hashlib.sha256(zero[-1] + zero[-1]).digest())
+            self._push(frontier, zero[height], height)
+            n += 1 << height
+        return frontier[target.bit_length() - 1]
+
+    def hexdigest(self):
+        digest = self.digest()
+        return digest.hex() if digest is not None else None
+
+
+def valid_digest(algorithm, digest, size):
+    # NULL has a single precise meaning: there is no BEP 52 pieces root for
+    # an empty file. Never confuse that with a missing or incomplete hash set.
+    if algorithm == "btrh" and size == 0:
+        return digest is None
+    return isinstance(digest, bytes) and len(digest) == HASH_LENGTHS[algorithm]
+
+
+def valid_hash_set(algorithms, digests, size):
+    return (set(digests) == set(algorithms)
+            and all(valid_digest(a, digests[a], size) for a in algorithms))
+
+
 def get_hasher(algorithm):
+    if algorithm == "btrh":
+        return BitTorrentRoot
     if algorithm == "blake3-256":
         try:
             from blake3 import blake3
@@ -238,7 +338,10 @@ def get_hash_factory(algorithms):
     # Validate dependencies, constructors and lengths BEFORE any flags change.
     try:
         for a, h in make().items():
-            if len(h.digest()) != HASH_LENGTHS[a]:
+            if not valid_digest(a, h.digest(), 0):
+                raise ScanError(f"Unexpected empty-file digest for {a}")
+            h.update(b"abc")
+            if not valid_digest(a, h.digest(), 3):
                 raise ScanError(f"Unexpected digest length for {a}")
     except (ValueError, TypeError) as e:
         raise ScanError(f"Hash algorithm unavailable: {e}") from e
@@ -252,12 +355,19 @@ def compare_hashes(left, right):
     is just a candidate. Never fall back after any stronger mismatch; a
     secondary disagreement after strongest equality is a conflict.
     """
-    shared = [a for a in HASH_PRIORITY if a in left and a in right]
+    shared = []
+    for a in HASH_PRIORITY:
+        if a not in left or a not in right:
+            continue
+        if a == "btrh" and left[a] is None and right[a] is None:
+            # Empty files have no root to compare. Their equal size is handled
+            # by the caller, and any other shared hashes can still be compared.
+            continue
+        if not valid_digest(a, left[a], 1) or not valid_digest(a, right[a], 1):
+            raise ScanError(f"Invalid or inconsistent digest for {a}")
+        shared.append(a)
     if not shared:
         return "unknown", None
-    for a in shared:
-        if len(left[a]) != HASH_LENGTHS[a] or len(right[a]) != HASH_LENGTHS[a]:
-            raise ScanError(f"Invalid digest length for {a}")
     strongest = shared[0]
     if left[strongest] != right[strongest]:
         return "mismatch", strongest
@@ -321,7 +431,10 @@ CREATE TABLE IF NOT EXISTS inodes(
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS hashes(
     drive TEXT NOT NULL, inode TEXT NOT NULL, algorithm TEXT NOT NULL,
-    digest BLOB NOT NULL CHECK(length(digest)>0),
+    digest BLOB CHECK(
+        (digest IS NULL AND algorithm='btrh') OR
+        (typeof(digest)='blob' AND length(digest)>0)
+    ),
     PRIMARY KEY(drive,inode,algorithm),
     FOREIGN KEY(drive,inode) REFERENCES inodes(drive,inode) ON DELETE CASCADE
 ) WITHOUT ROWID;
@@ -552,8 +665,7 @@ class Worker:
                     digests = dict(self.c.execute(
                         "SELECT algorithm,digest FROM hashes WHERE drive=? AND inode=?",
                         (self.name, key)))
-                hit = (set(digests) == set(self.cfg.algorithms)
-                       and all(len(digests[a]) == HASH_LENGTHS[a] for a in self.cfg.algorithms))
+                hit = valid_hash_set(self.cfg.algorithms, digests, before.st_size)
             if not hit:
                 hashers = self.hasher()
                 read = 0
@@ -568,8 +680,7 @@ class Worker:
                 if read != before.st_size:
                     raise ScanError("File size changed during hashing")
                 digests = {a: h.digest() for a, h in hashers.items()}
-                if set(digests) != set(self.cfg.algorithms) or any(
-                        len(digests[a]) != HASH_LENGTHS[a] for a in self.cfg.algorithms):
+                if not valid_hash_set(self.cfg.algorithms, digests, before.st_size):
                     raise ScanError("Incomplete or invalid hash set")
             after = os.fstat(fd)
             current = os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -771,7 +882,11 @@ def status(cfg):
                 print(f"  {display(e['path'])}: {e['stage']}: {e['message']}")
         print("Cached physical inodes (including stale rows until a successful scan):",
               c.execute("SELECT count(*) FROM inodes").fetchone()[0])
-        print("Stored digests:", c.execute("SELECT count(*) FROM hashes").fetchone()[0])
+        print("Stored digests:", c.execute("SELECT count(digest) FROM hashes").fetchone()[0])
+        if "btrh" in cfg.algorithms:
+            print("Empty-file BTRH markers (no pieces root):", c.execute(
+                "SELECT count(*) FROM hashes WHERE algorithm='btrh' AND digest IS NULL"
+            ).fetchone()[0])
         print("Algorithms:", cfg.algorithm_key, "; primary:", cfg.primary_algorithm)
 
 
@@ -807,12 +922,26 @@ def analyze(cfg, min_shared_size):
                             "run status and resume scan --apply")
         if cfg.primary_algorithm in WEAK_HASHES:
             raise ScanError("Duplicate analysis requires a strong hash (not just SHA-1 or MD5)")
-        # A complete scan must contain one digest per inode and configured
-        # algorithm. Reject contradictory secondary digests in primary groups.
+        # A complete scan must contain one hash row per inode and configured
+        # algorithm. Empty-file BTRH rows have NULL instead of a fabricated root.
+        # Reject malformed rows and contradictory secondary digests.
+        inode_count = c.execute("SELECT count(*) FROM inodes").fetchone()[0]
         for a in cfg.algorithms:
-            if c.execute("SELECT count(*) FROM hashes WHERE algorithm=?", (a,)).fetchone()[0] != \
-                    c.execute("SELECT count(*) FROM inodes").fetchone()[0]:
+            if c.execute("SELECT count(*) FROM hashes WHERE algorithm=?", (a,)).fetchone()[0] != inode_count:
                 raise ScanError(f"Incomplete {a} index; rescan")
+            if a == "btrh":
+                bad = c.execute("""SELECT 1 FROM hashes h JOIN inodes i
+                    ON i.drive=h.drive AND i.inode=h.inode
+                    WHERE h.algorithm='btrh' AND (
+                        (i.size=0 AND h.digest IS NOT NULL) OR
+                        (i.size>0 AND (h.digest IS NULL OR length(h.digest)<>32))) LIMIT 1
+                    """).fetchone()
+            else:
+                bad = c.execute("""SELECT 1 FROM hashes WHERE algorithm=?
+                    AND (digest IS NULL OR length(digest)<>?) LIMIT 1""",
+                    (a, HASH_LENGTHS[a])).fetchone()
+            if bad:
+                raise ScanError(f"Invalid {a} digest in index; rescan")
         if len(cfg.algorithms) > 1:
             conflict = c.execute("""
                 WITH repeated AS (
@@ -820,7 +949,7 @@ def analyze(cfg, min_shared_size):
                     GROUP BY size,digest HAVING count(*)>1
                 )
                 SELECT h.algorithm FROM repeated r JOIN primary_content p
-                    ON p.size=r.size AND p.digest=r.digest
+                    ON p.size=r.size AND p.digest IS r.digest
                 JOIN hashes h ON h.drive=p.drive AND h.inode=p.inode
                 GROUP BY r.size,r.digest,h.algorithm
                 HAVING count(DISTINCT h.digest)>1 LIMIT 1
@@ -906,9 +1035,11 @@ def analyze(cfg, min_shared_size):
         print("No files were moved, linked, unlinked or deduplicated.")
 
 
-def lookup(cfg, specs, limit=None):
-    if limit is not None and limit <= 0:
-        raise ScanError("--limit must be positive")
+def lookup(cfg, specs, limit=None, size=None):
+    if limit is not None and not 0 < limit < 2**63 - 1:
+        raise ScanError("--limit must be a positive SQLite-sized integer")
+    if size is not None and not 0 <= size <= 2**63 - 1:
+        raise ScanError("--size must be a nonnegative SQLite-sized integer (bytes)")
     requested = {}
     for spec in specs:
         a, d = parse_hash(spec)
@@ -925,6 +1056,8 @@ def lookup(cfg, specs, limit=None):
             log("WARNING: scan incomplete; only committed paths observed in the latest attempt are searched")
         if primary in WEAK_HASHES:
             log("WARNING: weak-hash-only matches are candidates, not proof of identical content")
+        if primary == "btrh" and size is None:
+            log("NOTE: Different file sizes may share a Merkle root; give --size from the torrent file tree")
         log(f"Lookup using {primary}" + ("; requiring agreement with " + ", ".join(chosen[1:])
                                           if len(chosen)>1 else ""))
         sql = """SELECT d.root,e.path,i.size,h.drive FROM hashes h
@@ -934,6 +1067,9 @@ def lookup(cfg, specs, limit=None):
             WHERE h.algorithm=? AND h.digest=? AND e.kind='file'
             AND e.seen=d.attempt AND d.status IN ('scanning','complete','incomplete')"""
         params = [primary, requested[primary]]
+        if size is not None:
+            sql += " AND i.size=?"
+            params.append(size)
         for a in chosen[1:]:
             sql += """ AND EXISTS(SELECT 1 FROM hashes x
                         WHERE x.drive=h.drive AND x.inode=h.inode
@@ -967,6 +1103,7 @@ def main(argv=None):
     lk = sub.add_parser("lookup", help="Find indexed file paths by one or more algorithm:hex digests")
     lk.add_argument("hashes", nargs="+", metavar="ALGORITHM:HEX")
     lk.add_argument("--limit", type=int, help="Limit returned physical file paths")
+    lk.add_argument("--size", type=int, help="Require exact file size in bytes (recommended for BTRH)")
     an = sub.add_parser("analyze", help="Analyze a complete snapshot")
     an.add_argument("--min-shared-size", type=int, default=0,
                     help="Minimum bytes per content edge for connected components only")
@@ -978,7 +1115,7 @@ def main(argv=None):
         if args.command == "status":
             status(cfg)
         elif args.command == "lookup":
-            lookup(cfg, args.hashes, args.limit)
+            lookup(cfg, args.hashes, args.limit, args.size)
         else:
             if args.min_shared_size < 0:
                 raise ScanError("--min-shared-size must be nonnegative")
