@@ -1,4 +1,4 @@
-# CAS manager v0.3 — phase 1: multi-hash scan and content index
+# CAS manager v0.4 — phase 1: multi-hash scan and content index
 
 Linux scanner for a content-addressed storage tree spread across multiple **physical**
 filesystems. The output is a persistent SQLite database useful for future
@@ -46,21 +46,24 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-The default computes SHA-256, SHA-1, MD5, BLAKE3-256, and the BitTorrent v2 Merkle root (BTRH) in one pass. If you
-prefer a dependency-free option, omit `blake3-256` from the `algorithms` array
-before creating the database and run with `python3` directly. All other supported
+The default computes SHA-256, SHA-1, MD5, BLAKE3-256, and the BitTorrent v2
+Merkle root (BTRH) in one pass. BLAKE3's Python package is required only when
+that algorithm is enabled. The interactive display uses `tqdm`; you can omit
+it if you use `scan --no-progress` or run non-interactively. All other supported
 algorithms are available through the standard library on a typical Python/OpenSSL
 build. All configured constructors are checked before any immutable flags change.
 
-**Fresh database only:** v0.3 uses schema version 3. There is intentionally no
-migration or compatibility with v0.1 or v0.2. Choose a new database path. The set of
-algorithms is pinned for the lifetime of a v0.3 database; you can change the
-order, but adding or removing algorithms requires a fresh database and a
-new scan. Choose the desired list before your multi-day scan.
+**Upgrade from v0.3:** Stop the old scanner gracefully (Ctrl+C and wait for its
+last checkpoint), install `tqdm` in the same Python environment, and replace
+only the Python script with v0.4. Keep your existing TOML and SQLite database
+(including any SQLite sidecars). Run the same command again. The database schema
+is unchanged (version 3); there is no migration or need to rehash cached data.
+v0.1 and v0.2 databases are still not supported. The set of algorithms is pinned
+for the lifetime of a database; you can change their order, but adding or
+removing algorithms requires a fresh database and a new scan.
 
-The development environment lacked the BLAKE3 package, so its optional known
-test vector is skipped when unavailable. The remaining tests (including the
-parallel hashing tests) use standard-library algorithms.
+The current tests were run with real tqdm and BLAKE3 packages installed in the
+test environment. Optional dependency-specific tests skip when unavailable.
 
 ## Configure
 
@@ -235,8 +238,43 @@ sudo .venv/bin/python cas_manager.py --config cas-manager.toml scan --apply
 ```
 
 Use a persistent terminal session (e.g. `tmux`) on your storage server for a
-multi-day scan. You can tee output to a logfile, but use shell `set -o pipefail`
-if you need the exact exit status:
+multi-day scan. Interactive stderr now displays one live tqdm progress bar per
+HDD, rather than printing a new line on each database commit.
+
+### Live progress
+
+The total for each bar is the used space of its whole filesystem, calculated
+in O(1) from `statvfs`:
+
+```python
+total = (f_blocks - f_bfree) * f_frsize
+```
+
+This is deliberately an approximation, not an extra traversal or a `du`
+pre-scan. Other directories, filesystem overhead, sparse files, compression
+and other allocation differences mean the bar may finish below 100% (or
+occasionally exceed the estimate). A complete scan displays `COMPLETE` rather
+than artificially filling the bar to 100%.
+
+The bar advances for each content chunk hashed. For a resumed scan, the scanner
+also credits each unchanged, validated cached inode once when it is encountered,
+so previous work is reflected in the bar without rereading content. Hardlink
+aliases do not contribute additional cached bytes; the in-memory set is bounded
+by the commit batch, and committed entries are checked using the current attempt
+ID and the existing SQLite inode index. Counters show entries, new hash sets,
+cache hits and errors. The byte rate and ETA are estimates of scan coverage
+(including cache hits), not exact physical disk transfer rate. `status` still
+reports actual bytes read in the current attempt.
+
+Errors are written with tqdm's cursor-safe logging, while successful database
+commits do not add new log lines in interactive mode. Each completed drive
+keeps its own bar until the other drives finish. Database durability and commit
+intervals are unchanged.
+
+If stderr is not a terminal, the progress display automatically falls back to
+the original checkpoint log lines. You can explicitly request that behavior
+with `scan --apply --no-progress`. You can tee output to a logfile, but use shell
+`set -o pipefail` if you need the exact exit status:
 
 ```bash
 set -o pipefail
@@ -445,3 +483,7 @@ against the supplied reference tree implementation over many boundary sizes,
 fragmented incremental updates, partial leaves and zero padding. They also
 cover empty-file NULL markers, parallel hash-set commits and resume, and a
 constructed cross-size root match disambiguated by `lookup --size`.
+The progress tests also cover real tqdm multi-drive rendering without checkpoint
+log spam, unique-byte credit for hardlinks across batch boundaries, resume
+credit, error reporting, the approximate filesystem-used total, and unchanged
+database schema version.

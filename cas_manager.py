@@ -550,12 +550,68 @@ ENTRY_UPSERT = """INSERT INTO entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
  gid=excluded.gid,mtime_ns=excluded.mtime_ns,ctime_ns=excluded.ctime_ns,seen=excluded.seen"""
 
 
+def filesystem_used_bytes(sv):
+    """O(1) approximate total; includes all other files on this filesystem."""
+    return max(0, sv.f_blocks - sv.f_bfree) * sv.f_frsize
+
+
+def load_tqdm():
+    try:
+        from tqdm import tqdm
+    except ImportError as e:
+        raise ScanError("Install tqdm in this Python environment "
+                        "(pip install tqdm), or use scan --no-progress") from e
+    return tqdm
+
+
+class DriveProgress:
+    """One tqdm bar per HDD. Only its corresponding worker updates it."""
+
+    def __init__(self, tqdm, name, total, position, stream=None):
+        self.tqdm = tqdm
+        self.stream = sys.stderr if stream is None else stream
+        self.bar = tqdm(total=total, desc=name, position=position,
+                        unit="B", unit_scale=True, unit_divisor=1024,
+                        dynamic_ncols=True, leave=True, mininterval=0.5,
+                        maxinterval=5, miniters=1, file=self.stream)
+        self.last_report = 0.0
+
+    def advance(self, count):
+        self.bar.update(count)
+
+    def report(self, worker, status=None):
+        # Even if files are empty or cached aliases, keep the counters and
+        # elapsed time visible. Throttle formatting to avoid per-file overhead.
+        now = time.monotonic()
+        if status is None and now - self.last_report < 1:
+            return
+        self.last_report = now
+        prefix = f"{status.upper()} | " if status else ""
+        self.bar.set_postfix_str(
+            f"{prefix}{worker.visited:,} ent, {worker.hashed:,} hash, "
+            f"{worker.reused:,} hit, {worker.error_count} err",
+            refresh=True)
+
+    def write(self, message):
+        # tqdm coordinates cursor movement and locking across simultaneous bars.
+        self.tqdm.write(message, file=self.stream)
+
+    def close(self):
+        self.bar.close()
+
+
 class Worker:
-    def __init__(self, cfg, volume, stop, flags, hasher, verify_volume=inspect_volume):
+    def __init__(self, cfg, volume, stop, flags, hasher, verify_volume=inspect_volume,
+                 progress=None):
         self.cfg, self.v, self.stop = cfg, volume, stop
         self.name = volume.drive.name
         self.flags, self.hasher = flags, hasher
         self.verify_volume = verify_volume
+        self.progress = progress
+        # Only the uncommitted batch needs an in-memory inode set. Committed
+        # paths already have the current attempt ID in SQLite.
+        self.progress_pending = set()
+        self.cached_bytes = 0
         self.attempt = uuid.uuid4().hex
         self.entries = []
         self.pending_inodes = {}
@@ -594,17 +650,29 @@ class Worker:
         self.entries.clear()
         self.pending_inodes.clear()
         self.pending_hashes.clear()
+        self.progress_pending.clear()
         self.errors.clear()
         self.last = time.monotonic()
-        log(f"[{self.name}] committed: {self.visited:,} entries, {self.hashed:,} hash sets, "
-            f"{self.reused:,} cache hits, {human(self.read_bytes)} read, {self.error_count} errors")
+        if self.progress is None:
+            log(f"[{self.name}] committed: {self.visited:,} entries, {self.hashed:,} hash sets, "
+                f"{self.reused:,} cache hits, {human(self.read_bytes)} read, {self.error_count} errors")
+        else:
+            self.progress.report(self)
 
     def checkpoint(self):
         # Also invoked between read chunks, so previous completed files can be
         # committed even during a very large file's hash.
         self.flush()
+        if self.progress is not None:
+            self.progress.report(self)
         if self.stop.is_set():
             raise Stopped("stop requested")
+
+    def message(self, msg):
+        if self.progress is not None:
+            self.progress.write(msg)
+        else:
+            log(msg)
 
     def error(self, path, stage, exc):
         msg = f"{type(exc).__name__}: {exc}"
@@ -612,7 +680,7 @@ class Worker:
         msg = msg.encode("utf-8", "backslashreplace").decode()
         self.errors.append((self.name, self.attempt, path, stage, msg, time.time()))
         self.error_count += 1
-        log(f"[{self.name}] {display(path)} {stage}: {msg}")
+        self.message(f"[{self.name}] {display(path)} {stage}: {msg}")
         self.flush()
         if self.error_count >= self.cfg.max_errors:
             raise Stopped("error limit reached; check logs/filesystem")
@@ -638,6 +706,18 @@ class Worker:
         jobs = [self.hash_pool.submit(h.update, block) for h in hashers.values()]
         for job in jobs:
             job.result()
+
+    def credit_cached_file(self, key, size):
+        if self.progress is None or size == 0:
+            return
+        if key in self.progress_pending:
+            return
+        already_seen = self.c.execute("""SELECT 1 FROM entries
+            WHERE drive=? AND inode=? AND seen=? LIMIT 1""",
+            (self.name, key, self.attempt)).fetchone()
+        if already_seen is None:
+            self.cached_bytes += size
+            self.progress.advance(size)
 
     def file(self, parent, name, path, initial):
         fd = os.open(name, FILE_FLAGS, dir_fd=parent)
@@ -677,6 +757,8 @@ class Worker:
                     read += len(block)
                     self.read_bytes += len(block)
                     self.update_hashes(hashers, block)
+                    if self.progress is not None:
+                        self.progress.advance(len(block))
                 if read != before.st_size:
                     raise ScanError("File size changed during hashing")
                 digests = {a: h.digest() for a, h in hashers.items()}
@@ -689,12 +771,15 @@ class Worker:
                 raise ScanError("File or immutable flag changed during scan; stop other writers")
             if hit:
                 self.reused += 1
+                self.credit_cached_file(key, after.st_size)
             else:
                 self.hashed += 1
                 self.pending_inodes[key] = (self.name, key, after.st_size, after.st_blocks,
                     after.st_nlink, after.st_mode, after.st_uid, after.st_gid,
                     after.st_mtime_ns, after.st_ctime_ns, flags)
                 self.pending_hashes[key] = digests
+            if self.progress is not None:
+                self.progress_pending.add(key)
             self.record(path, after, "file", key)
         finally:
             os.close(fd)
@@ -756,7 +841,10 @@ class Worker:
                 (status, time.time(), time.time(), sv.f_blocks*sv.f_frsize if sv else None,
                  sv.f_bfree*sv.f_frsize if sv else None, sv.f_bavail*sv.f_frsize if sv else None,
                  self.name))
-        log(f"[{self.name}] {status.upper()}")
+        if self.progress is not None:
+            self.progress.report(self, status)
+        else:
+            log(f"[{self.name}] {status.upper()}")
 
     def run(self):
         with contextlib.closing(connect(self.cfg.database)) as c:
@@ -780,7 +868,7 @@ class Worker:
                 if not self.error_count:
                     status = "complete"
             except Stopped as exc:
-                log(f"[{self.name}] stopped: {exc}")
+                self.message(f"[{self.name}] stopped: {exc}")
             except (OSError, ScanError) as exc:
                 try:
                     self.error(b"", "drive", exc)
@@ -810,12 +898,15 @@ def scan_lock(path):
         os.close(fd)
 
 
-def run_scan(cfg, apply):
+def run_scan(cfg, apply, no_progress=False):
     vols = preflight(cfg)
+    totals = {}
     for v in vols:
         sv = os.statvfs(v.drive.root)
+        totals[v.drive.name] = filesystem_used_bytes(sv)
         log(f"{v.drive.name}: {v.drive.root} (mounted at {v.drive.mount}; "
-            f"{human(sv.f_bavail*sv.f_frsize)} available)")
+            f"{human(sv.f_bavail*sv.f_frsize)} available; "
+            f"{human(totals[v.drive.name])} used, approximate scan total)")
     log(f"Hashes: {cfg.algorithm_key}; primary: {cfg.primary_algorithm}; "
         f"up to {min(cfg.hash_workers, len(cfg.algorithms))} hashing threads per drive")
     if not apply:
@@ -826,6 +917,12 @@ def run_scan(cfg, apply):
         raise ScanError("Run scan --apply as root with CAP_LINUX_IMMUTABLE")
     hasher = get_hash_factory(cfg.algorithms)
     flags = LinuxFlags()
+    # Auto-enable on interactive stderr only. Non-TTY logging / opt-out
+    # remains compatible with existing scripts and log collectors.
+    tqdm = load_tqdm() if not no_progress and sys.stderr.isatty() else None
+    if tqdm is not None:
+        log("Progress totals approximate whole-filesystem used space; bars count "
+            "data read + validated cached inode bytes (once per inode).")
     os.umask(0o077)
     Path(cfg.database).parent.mkdir(parents=True, exist_ok=True)
     stop = threading.Event()
@@ -839,17 +936,30 @@ def run_scan(cfg, apply):
         old_signals = {sig: signal.signal(sig, lambda *_: stop.set())
                        for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(vols)) as pool:
-                futures = [pool.submit(Worker(cfg, v, stop, flags, hasher).run) for v in vols]
-                results = []
-                for f in concurrent.futures.as_completed(futures):
-                    try:
-                        results.append(f.result())
-                    except Exception as exc:
-                        stop.set()
-                        log(f"Fatal worker failure: {exc!r}")
-                        results.append("failed")
-            return 130 if stop.is_set() else (0 if all(r == "complete" for r in results) else 1)
+            # Create in configured order and close only after every worker
+            # finishes, so a completed drive does not shift other live rows.
+            with contextlib.ExitStack() as stack:
+                workers = []
+                for i, v in enumerate(vols):
+                    progress = None
+                    if tqdm is not None:
+                        progress = DriveProgress(tqdm, v.drive.name, totals[v.drive.name], i)
+                        stack.callback(progress.close)
+                    workers.append(Worker(cfg, v, stop, flags, hasher, progress=progress))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(vols)) as pool:
+                    futures = {pool.submit(w.run): w for w in workers}
+                    results = []
+                    for f in concurrent.futures.as_completed(futures):
+                        worker = futures[f]
+                        try:
+                            results.append(f.result())
+                        except Exception as exc:
+                            stop.set()
+                            worker.message(f"Fatal worker failure [{worker.name}]: {exc!r}")
+                            if worker.progress is not None:
+                                worker.progress.report(worker, "failed")
+                            results.append("failed")
+                return 130 if stop.is_set() else (0 if all(r == "complete" for r in results) else 1)
         finally:
             for sig, old in old_signals.items():
                 signal.signal(sig, old)
@@ -1099,6 +1209,8 @@ def main(argv=None):
     g = scan.add_mutually_exclusive_group()
     g.add_argument("--apply", action="store_true", help="Set immutable flags and index content")
     g.add_argument("--dry-run", action="store_true", help="Preflight only (the default)")
+    scan.add_argument("--no-progress", action="store_true",
+                      help="Disable interactive tqdm bars and use checkpoint log lines")
     sub.add_parser("status", help="Read committed progress, safe during a scan")
     lk = sub.add_parser("lookup", help="Find indexed file paths by one or more algorithm:hex digests")
     lk.add_argument("hashes", nargs="+", metavar="ALGORITHM:HEX")
@@ -1111,7 +1223,7 @@ def main(argv=None):
     try:
         cfg = load_config(args.config)
         if args.command == "scan":
-            return run_scan(cfg, args.apply)
+            return run_scan(cfg, args.apply, args.no_progress)
         if args.command == "status":
             status(cfg)
         elif args.command == "lookup":

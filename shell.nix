@@ -6,6 +6,7 @@ mkShell {
   buildInputs = [
     (python3.withPackages (pp: with pp; [
       blake3
+      tqdm
     ]))
   ];
 }

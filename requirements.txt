@@ -1,2 +1,4 @@
+# Required for the default interactive live progress display.
+tqdm>=4.66,<5
 # Only necessary if algorithms includes "blake3-256" (default).
 blake3>=0.4.1,<2

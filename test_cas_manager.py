@@ -109,6 +109,25 @@ class FakeFlags:
         return self.map[key]
 
 
+class FakeProgress:
+    def __init__(self):
+        self.n = 0
+        self.updates = []
+        self.messages = []
+        self.status = None
+
+    def advance(self, count):
+        self.n += count
+        self.updates.append(count)
+
+    def report(self, worker, status=None):
+        if status is not None:
+            self.status = status
+
+    def write(self, message):
+        self.messages.append(message)
+
+
 class ScannerTests(unittest.TestCase):
     def setUp(self):
         # Keep test files in the caller's workspace, not external locations.
@@ -135,10 +154,10 @@ class ScannerTests(unittest.TestCase):
         self.calls += 1
         return self.factory()
 
-    def worker(self, i, stop=None, hasher=None):
+    def worker(self, i, stop=None, hasher=None, progress=None):
         v = self.volumes[i]
         return cm.Worker(self.cfg, v, stop or threading.Event(), self.flags,
-                         hasher or self.hasher, verify_volume=lambda _: v)
+                         hasher or self.hasher, verify_volume=lambda _: v, progress=progress)
 
     def db(self):
         return contextlib.closing(cm.connect(self.cfg.database, readonly=True))
@@ -492,6 +511,89 @@ cm.Worker(cfg,v,threading.Event(),FakeFlags(),factory,lambda _:v).run()
         self.assertEqual(cm.compare_hashes({"btrh":None},{"btrh":None}),("unknown",None))
         with self.assertRaises(cm.ScanError):
             cm.compare_hashes({"btrh":None},{"btrh":bytes(32)})
+
+    def test_progress_unique_inode_bytes_across_commits_and_resume(self):
+        # Both between-commit (SQLite) and within-batch (bounded set) aliases.
+        data = b"abc" * 800000
+        (self.a/"a").write_bytes(data)
+        os.link(self.a/"a",self.a/"alias1")
+        os.link(self.a/"a",self.a/"alias2")
+        (self.a/"small").write_bytes(b"small")
+        (self.a/"empty").touch()
+        expected = len(data)+5
+        for batch in (1, 9999):
+            with self.subTest(batch=batch):
+                self.cfg = cm.dataclasses.replace(self.cfg, commit_files=batch)
+                p = FakeProgress()
+                w = self.worker(0, progress=p)
+                self.assertEqual(w.run(), "complete")
+                self.assertEqual(p.n, expected)
+                self.assertEqual(p.status, "complete")
+                self.assertLessEqual(max(p.updates), len(data))
+                # Resume: all regular file hashes are now cached.
+                p2 = FakeProgress()
+                w2 = self.worker(0,progress=p2)
+                self.assertEqual(w2.run(), "complete")
+                self.assertEqual(p2.n,expected)
+                self.assertEqual(w2.read_bytes,0)
+                self.assertEqual(w2.cached_bytes,expected)
+        self.assertEqual(self.calls,3)  # two nonempty and one empty inode
+
+    def test_progress_errors_dont_hide_logs_or_completion(self):
+        f = self.a/"bad"
+        f.write_bytes(b"test")
+        st = f.stat()
+        self.flags.reject.add((st.st_dev,st.st_ino))
+        p = FakeProgress()
+        self.assertEqual(self.worker(0,progress=p).run(),"incomplete")
+        self.assertEqual(p.n,0)
+        self.assertEqual(p.status,"incomplete")
+        self.assertTrue(any("cannot make immutable" in m for m in p.messages))
+
+    def test_approx_total_statvfs_used(self):
+        from types import SimpleNamespace
+        sv = SimpleNamespace(f_blocks=1000,f_bfree=400,f_bavail=380,f_frsize=4096)
+        self.assertEqual(cm.filesystem_used_bytes(sv),600*4096)
+
+    def test_tqdm_multi_drive_scan_and_no_commit_lines(self):
+        try:
+            from tqdm import tqdm
+        except ImportError:
+            self.skipTest("tqdm package unavailable")
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        terminal = Terminal()
+        (self.a/"one").write_bytes(b"a"*100)
+        (self.b/"two").write_bytes(b"b"*200)
+        real_worker = cm.Worker
+        constructed = []
+        def create_worker(cfg,v,stop,flags,hasher,progress=None):
+            w = real_worker(cfg,v,stop,flags,hasher,verify_volume=lambda _:v,
+                            progress=progress)
+            constructed.append(w)
+            return w
+        old_umask = os.umask(0o077)
+        try:
+            with mock.patch.object(cm, "preflight", return_value=self.volumes), \
+                 mock.patch.object(cm.os, "geteuid", return_value=0), \
+                 mock.patch.object(cm, "LinuxFlags", return_value=self.flags), \
+                 mock.patch.object(cm, "Worker", side_effect=create_worker), \
+                 mock.patch.object(cm.sys, "stderr", terminal):
+                self.assertEqual(cm.run_scan(self.cfg, True), 0)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(len(constructed),2)
+        self.assertEqual([w.progress.bar.n for w in constructed],[100,200])
+        self.assertEqual([w.progress.bar.total for w in constructed],
+                         [cm.filesystem_used_bytes(os.statvfs(v.drive.root)) for v in self.volumes])
+        self.assertTrue(all(w.progress.bar.disable for w in constructed)) # closed
+        rendered = terminal.getvalue()
+        self.assertIn("COMPLETE",rendered)
+        self.assertIn("approximate scan total",rendered)
+        self.assertNotIn("committed:",rendered)
+        with self.db() as c:
+            self.assertEqual(c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],"3")
 
     def test_lock(self):
         with cm.scan_lock(self.cfg.database):
