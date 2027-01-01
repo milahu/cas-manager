@@ -2,8 +2,8 @@
 
 **User:** Anonymous  
 **Created:** 2026/12/31 0:23:32  
-**Updated:** 2026/12/31 0:30:44  
-**Exported:** 2026/12/31 19:48:42  
+**Updated:** 2027/1/1 11:30:52  
+**Exported:** 2027/1/1 12:10:44  
 **Link:** [<https://chatgpt.com/c/6b359273-9754-83ed-b2ce-e2fa116b25f2>](https://chatgpt.com/c/6b359273-9754-83ed-b2ce-e2fa116b25f2)
 
 ## Prompt:
@@ -346,9 +346,317 @@ For your specific interest in filename-independent, file-level content addressin
 
 Magnet links provide much of the vocabulary needed for such a system, and Shareaza and Bitzi are interesting historical precedents for parts of this idea.
 
+## Prompt:
+
+1/1/2027, 11:30:11 AM
+
+# Response annotations:
+
+<response-annotations>
+[{"id":"95e4230f-74f4-4dfd-909f-4f714f609158","text":"Magnet links as a universal file identifier","source":{"contentOffsets":{"startOffset":9506,"endOffset":9549},"bodyOffsets":{"startOffset":9396,"endOffset":9439},"messageId":"69608ca5-0a60-4428-beb9-631c54c680d7","startOffset":9506,"endOffset":9549}}]
+</response-annotations>
+
+## My request:
+
+> Magnet links as a universal file identifier
+
+side question:
+
+do you know p2p filesharing tools that support fetching files by their MD5 hash from multiple sources/mirrors? these sources can be simple HTTP servers with a CAS filesystem ([<https://github.com/milahu/cas-filesystem-spec>](https://github.com/milahu/cas-filesystem-spec)) which serve the file from an URL like `http://example.com/cas/md5/{md5_hash}`), or these sources can be peer-to-peer networks (DHT, Kad, Edonkey, ...) (but they have to support fetching files by their MD5 hash)
+
 ## Response:
 
-12/31/2026, 12:26:22 AM
+1/1/2027, 11:30:15 AM
+
+> **⁨Searched⁩ ⁨⁨5⁩ websites⁩**
+>
+> **⁨Searched⁩ ⁨⁨9⁩ websites⁩**
+>
+> Worked for 10s
+
+The combination you are looking for is quite specific:
+
+- **Raw-file MD5 as the primary content identifier**, not ED2K, TTH, SHA-1 or a torrent infohash.
+- Multiple interchangeable sources for the same file.
+- Support for ordinary HTTP servers exposing a content-addressed filesystem.
+- Ideally, decentralized discovery of additional sources through a DHT or another P2P network.
+- No requirement for the original filename, directory structure or torrent metadata.
+
+There are existing tools that implement parts of this design. However, MD5-based decentralized source discovery is much less common than SHA-1, ED2K or TTH-based discovery.
+
+## 1. aria2 - probably the simplest existing solution for HTTP mirrors
+
+[aria2](https://github.com/aria2/aria2) already supports segmented downloads from multiple HTTP servers, with MD5 verification.
+
+This gives you:
+
+- Parallel downloads from multiple mirrors.
+- HTTP Range requests.
+- Automatic retries and mirror failover.
+- Resumable downloads.
+- MD5 verification.
+- JSON-RPC API for integration into other applications.
+- HTTP, HTTPS, FTP, SFTP and BitTorrent support.
+
+aria2 can even combine HTTP and BitTorrent sources when the corresponding torrent metadata is available. \<Cite refs={\["turn943821search0","turn943821search1","turn943821search2"\]}/\>
+
+**Missing features:** native MD5-based peer discovery, uploading files to other MD5-based peers, and automatic expansion of CAS server URL templates.
+
+A relatively small wrapper around aria2 could implement the HTTP part of your proposal.
+
+## 2. Metalink - an existing standard for exactly this kind of download
+
+Metalink is an IETF-standardized format for describing files, checksums and multiple interchangeable download sources.
+
+See [RFC 5854 - The Metalink Download Description Format](https://www.rfc-editor.org/rfc/rfc5854).
+
+For example, `file.meta4`:
+
+Download it using:
+
+Metalink also supports piece hashes, mirror priorities and geographical preferences.
+
+There is also [RFC 6249 - Metalink/HTTP](https://www.rfc-editor.org/rfc/rfc6249), which communicates mirror information through HTTP headers instead of separate XML files.
+
+Metalink is particularly relevant to your CAS filesystem because the servers themselves do not need to implement Metalink. They can simply be static HTTP servers.
+
+## 3. Shareaza - the most promising existing P2P client
+
+[Shareaza](https://shareaza.sourceforge.net/) is probably the closest historical implementation of your idea.
+
+It supports:
+
+- Multiple hashes identifying the same file.
+- MD5 hashing.
+- HTTP download sources.
+- Multi-source segmented downloads.
+- Gnutella, Gnutella2, eDonkey and BitTorrent.
+- Magnet links with explicit HTTP sources (`xs` and `as` parameters).
+- Alternate source discovery.
+
+Its magnet documentation explicitly describes combining P2P sources with HTTP and FTP mirrors. <Cite ref="turn696969search1"/>
+
+For example:
+
+However, I could not confirm that an unmodified Shareaza client will accept this particular MD5-only magnet and perform decentralized MD5-based source discovery.
+
+**Shareaza's ability to calculate and store MD5 hashes does not necessarily mean that its underlying networks can search by MD5.** Its source code would be worth investigating.
+
+## 4. Which P2P networks actually support raw MD5?
+
+| Network | Native identifier | MD5-only retrieval |
+|----|----|----|
+| eDonkey | ED2K | No |
+| eMule Kad | ED2K | No |
+| Overnet | ED2K | No |
+| Gnutella | SHA-1 | No |
+| Gnutella2 | Multiple URN types | Potentially; implementation-dependent |
+| FastTrack | UUHash | No |
+| Direct Connect | TTH | No |
+| BitTorrent | BTIH / BTMH | No |
+| IPFS | CID | No, not in standard implementations |
+| Napster / OpenNap | Partial MD5 | No, not raw-file MD5 |
+| Winny | MD5-based identifiers | Unverified |
+| Shareaza | Multiple hashes | Unverified for MD5-only discovery |
+
+Napster is an interesting historical example. It used MD5, but only hashed approximately the first 300 KB of MP3 files, excluding certain metadata. Consequently, its MD5 identifiers are incompatible with ordinary `md5sum` output. <Cite ref="turn696969search6"/>
+
+I haven't found a verified, maintained, general-purpose P2P network that natively supports all your requirements.
+
+## 5. An existing standard you should know: URI resolution (N2R)
+
+This might be even more relevant to your [CAS filesystem specification](https://github.com/milahu/cas-filesystem-spec) than Metalink.
+
+There is an old experimental Internet standard:
+
+**[RFC 2483 - URI Resolution Services Necessary for URN Resolution](https://www.rfc-editor.org/rfc/rfc2483)**
+
+It defines several operations for resolving resource identifiers.
+
+| Operation | Meaning                       |
+|-----------|-------------------------------|
+| N2R       | Name to resource              |
+| N2L       | Name to location              |
+| N2Ls      | Name to multiple locations    |
+| N2C       | Name to resource description  |
+| N2Cs      | Name to multiple descriptions |
+
+Gnutella and Shareaza historically used HTTP endpoints like:
+
+Your proposal is effectively a filesystem-friendly version of N2R:
+
+An MD5-based implementation could use either:
+
+or:
+
+The advantage of your approach is that **a completely static HTTP server can implement the protocol without any application-specific server software**.
+
+## 6. Building MD5-based peer discovery using an existing DHT
+
+There are several libraries that could implement the missing source-discovery layer without implementing a complete new P2P transport protocol.
+
+| Library | Language | DHT |
+|----|----|----|
+| [libp2p](https://libp2p.io/) | Rust, Go, JS, others | Kademlia |
+| [OpenDHT](https://github.com/savoirfairelinux/opendht) | C++ | Kademlia-based |
+| [bittorrent-dht](https://github.com/webtorrent/bittorrent-dht) | JavaScript | Mainline DHT |
+| [jech/dht](https://github.com/jech/dht) | C | Mainline DHT |
+| [bmuller/kademlia](https://github.com/bmuller/kademlia) | Python | Kademlia |
+
+For example, you could define a 160-bit DHT lookup key:
+
+The SHA-1 operation here is just a mapping into the DHT keyspace, not a hash of the file itself.
+
+A dedicated DHT could then associate that key with providers of the file.
+
+The important limitation is that the standard BitTorrent DHT returns peer IP addresses and ports, not arbitrary HTTP URLs. You would need to define an additional convention or use a DHT supporting provider records or arbitrary values. I would also prefer a separate DHT network rather than repurposing the public BitTorrent DHT.
+
+## 7. A minimal architecture: CAS + DHT + aria2
+
+I think this would be a particularly elegant implementation of your proposal.
+
+<card gap={3}>
+  <svg viewBox="0 0 340 350" width="100%">
+    <rect x="76" y="5" width="188" height="42" rx="7" fill="#64748b" fillOpacity=".12" stroke="#64748b"/>
+    <text x="170" y="22" fontSize="11" textAnchor="middle" fill="currentColor">Content identifier</text>
+    <text x="170" y="36" fontSize="11" fontWeight="bold" textAnchor="middle" fill="currentColor">urn:md5:HASH</text>
+    <path d="M170 47 V62 H83 V77 M170 62 H257 V77" fill="none" stroke="currentColor" opacity=".5"/>
+    <rect x="8" y="77" width="150" height="48" rx="7" fill="#64748b" fillOpacity=".1" stroke="#64748b"/>
+    <text x="83" y="96" fontSize="11" fontWeight="bold" textAnchor="middle" fill="currentColor">Static mirror list</text>
+    <text x="83" y="111" fontSize="10" textAnchor="middle" fill="currentColor">Configured CAS servers</text>
+    <rect x="182" y="77" width="150" height="48" rx="7" fill="#64748b" fillOpacity=".1" stroke="#64748b"/>
+    <text x="257" y="96" fontSize="11" fontWeight="bold" textAnchor="middle" fill="currentColor">Kademlia DHT</text>
+    <text x="257" y="111" fontSize="10" textAnchor="middle" fill="currentColor">Dynamic peer discovery</text>
+    <path d="M83 125 V141 H170 M257 125 V141 H170 V155" fill="none" stroke="currentColor" opacity=".5"/>
+    <rect x="50" y="155" width="240" height="43" rx="7" fill="#64748b" fillOpacity=".1" stroke="#64748b"/>
+    <text x="170" y="172" fontSize="11" fontWeight="bold" textAnchor="middle" fill="currentColor">Source resolver</text>
+    <text x="170" y="187" fontSize="10" textAnchor="middle" fill="currentColor">Generate HTTP CAS URLs</text>
+    <path d="M170 198 V213 H56 V226 M170 213 V226 M170 213 H284 V226" fill="none" stroke="currentColor" opacity=".5"/>
+    {#each [56,170,284] as x,i}
+      <rect x={x-49} y="226" width="98" height="42" rx="6" fill="#64748b" fillOpacity=".1" stroke="#64748b"/>
+      <text x={x} y="243" fontSize="10" textAnchor="middle" fill="currentColor">{["HTTP mirror 1","HTTP mirror 2","P2P HTTP peer"][i]}</text>
+      <text x={x} y="257" fontSize="9" textAnchor="middle" fill="currentColor">/cas/md5/...</text>
+      <path d={`M${x} 268 V281 H170 V294`} fill="none" stroke="currentColor" opacity=".5"/>
+    {/each}
+    <rect x="76" y="294" width="188" height="48" rx="7" fill="#16a34a" fillOpacity=".08" stroke="#16a34a"/>
+    <text x="170" y="312" fontSize="11" fontWeight="bold" textAnchor="middle" fill="currentColor">aria2 / download engine</text>
+    <text x="170" y="328" fontSize="10" textAnchor="middle" fill="currentColor">Parallel ranges + hash verification</text>
+  </svg>
+</card>
+
+Every peer would be both an HTTP server and a downloader. The DHT would only be responsible for discovery.
+
+There would be no need for a specialized file-transfer protocol.
+
+### Example hypothetical CLI
+
+With explicit mirrors:
+
+### Example configuration
+
+This is a proposed architecture, not an existing application.
+
+## 8. Extending magnet links with CAS servers
+
+I noticed that your CAS filesystem repository already references the `cas` magnet parameter proposal in [libtorrent issue \#7960](https://github.com/arvidn/libtorrent/issues/7960). <Cite ref="turn943821view0"/>
+
+That seems like a natural extension for this use case.
+
+Instead of repeating complete file URLs:
+
+You could specify CAS roots:
+
+Or use generic URI templates, as defined in [RFC 6570](https://www.rfc-editor.org/rfc/rfc6570):
+
+The benefit of URI templates is that they can also support servers with nonstandard directory layouts, including existing file archives.
+
+For example:
+
+This would allow interoperability without requiring existing servers to reorganize their storage.
+
+## 9. Related standards and projects
+
+These are not necessarily MD5-compatible, but are architecturally relevant.
+
+| Project | Relevant feature |
+|----|----|
+| [RFC 6920 - Naming Things with Hashes](https://www.rfc-editor.org/rfc/rfc6920) | Standardized hash-based URIs and HTTP resolution |
+| [Metalink](https://www.rfc-editor.org/rfc/rfc5854) | Multiple mirrors and file hashes |
+| [Metalink/HTTP](https://www.rfc-editor.org/rfc/rfc6249) | Mirror discovery through HTTP headers |
+| [Shareaza](https://shareaza.sourceforge.net/) | Multi-network and HTTP downloads |
+| [apt-p2p](https://github.com/etotheipi/apt-p2p) | Historical DHT-based package distribution |
+| [apt-transport-ipfs](https://github.com/JaJuMa/apt-transport-ipfs) | Content-addressed package distribution |
+| [Perkeep](https://github.com/perkeep/perkeep) | HTTP-accessible content-addressed blobs |
+| [Rucio](https://github.com/ogarcia/rucio) | BLAKE3 file addressing and Kademlia discovery |
+| [zsync](http://zsync.moria.org.uk/) | Partial downloads using static HTTP servers |
+| [casync](https://github.com/systemd/casync) | Content-addressed chunk distribution |
+| [git-annex](https://git-annex.branchable.com/) | Hash-addressed files across multiple storage remotes |
+
+### git-annex deserves particular attention
+
+It supports MD5-based storage backends, including `MD5` and `MD5E`, and manages copies of files across different storage locations.
+
+It supports local disks, HTTP servers, SSH servers, object storage and custom special remotes.
+
+Its architecture is quite close to a distributed CAS filesystem. However, it generally requires repository metadata and does not provide global MD5-based DHT discovery or simultaneous multi-mirror segmented downloads.
+
+## 10. Comparison
+
+<card gap={2}>
+  <caption>Support for your specific requirements</caption>
+  <table>
+    <table-row>
+      <table-cell>Software</table-cell>
+      <table-cell>Raw MD5</table-cell>
+      <table-cell>HTTP mirrors</table-cell>
+      <table-cell>P2P discovery</table-cell>
+    </table-row>
+    {#each [["aria2",2,2,0],["Metalink",2,2,0],["Shareaza",1,2,1],["git-annex",2,1,0],["eMule",0,1,2],["IPFS",0,1,2],["Rucio",0,0,2],["Proposed CAS client",2,2,2]] as r}
+      <table-row>
+        <table-cell>{r[0]}</table-cell>
+        {#each r.slice(1) as v}
+          <table-cell>
+            {#if v===2}<icon name="check-circle-filled" color="success" size="lg"/>{:else if v===1}<icon name="minus-circle" color="warning" size="lg"/>{:else}<icon name="x-circle" color="secondary" size="lg"/>{/if}
+          </table-cell>
+        {/each}
+      </table-row>
+    {/each}
+  </table>
+  <row wrap="wrap" gap={3}>
+    <caption><icon name="check-circle-filled" color="success"/> Supported</caption>
+    <caption><icon name="minus-circle" color="warning"/> Partial or unverified</caption>
+    <caption><icon name="x-circle" color="secondary"/> Not supported</caption>
+  </row>
+  <caption>P2P discovery refers to each application's native hash type, not necessarily MD5.</caption>
+</card>
+
+## 11. One problem with using only MD5
+
+Apart from MD5's known collision vulnerabilities, there is another practical problem: whole-file hashes cannot verify individual downloaded chunks.
+
+Suppose you download a 10 GB file from five mirrors. One malicious or malfunctioning mirror sends corrupted bytes.
+
+You discover the problem only after completing the download, and you cannot determine which chunk was corrupted from the MD5 alone.
+
+An optional piece-hash manifest could solve this while preserving MD5 as the lookup identifier.
+
+Such a manifest must itself be authenticated or treated as untrusted until the file is independently verified.
+
+Alternatively, BTRH could serve as the optional tree hash.
+
+MD5 would remain useful as a legacy lookup key, while SHA-256 or another strong hash could provide integrity verification when obtained from a trusted source.
+
+------------------------------------------------------------------------
+
+**My preferred approach would be to combine aria2, a generic CAS URL resolver and a small Kademlia-based provider discovery service.**
+
+This avoids reinventing HTTP transfers, segmented downloads, bandwidth management and resumable downloads. The only genuinely new component would be decentralized discovery of servers holding a particular content hash.
+
+It would also make participation extremely easy: anyone with a collection of files could expose their CAS directory using nginx, Apache, Caddy or even Python's HTTP server. They would not necessarily need to run specialized P2P software themselves.
+
+## Response:
+
+1/1/2027, 11:30:23 AM
 
 ------------------------------------------------------------------------
 
