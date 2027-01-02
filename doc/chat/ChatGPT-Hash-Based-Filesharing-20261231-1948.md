@@ -2,8 +2,8 @@
 
 **User:** Anonymous  
 **Created:** 2026/12/31 0:23:32  
-**Updated:** 2027/1/1 12:40:13  
-**Exported:** 2027/1/1 12:44:02  
+**Updated:** 2027/1/2 13:42:48  
+**Exported:** 2027/1/2 14:00:25  
 **Link:** [<https://chatgpt.com/c/6b359273-9754-83ed-b2ce-e2fa116b25f2>](https://chatgpt.com/c/6b359273-9754-83ed-b2ce-e2fa116b25f2)
 
 ## Prompt:
@@ -1641,6 +1641,775 @@ Its greatest strength may actually be its simplicity:
 I would keep the basic [`cas-filesystem-spec`](https://github.com/milahu/cas-filesystem-spec) independent of BitTorrent entirely. BitTorrent DHT discovery, gossip discovery, static server lists, Bloom filters and other optimizations could all be optional layers.
 
 **A billion-file archive should be able to join the network by publishing a single URL.** I think that is a design principle worth pursuing.
+
+## Prompt:
+
+1/2/2027, 1:25:34 PM
+
+so as often, realistic solutions are hybrid solutions
+
+in this case, a pure DHT-based solution (where each file has its own DHT) would not scale to billions of files (or an "infinite" number of files)
+
+> An alternative existing approach worth noting is [IPNI](https://github.com/ipni/storetheindex?utm_source=chatgpt.com), which was specifically designed for indexing billions of content identifiers. It publishes incremental inventory changes in batches rather than requiring periodic full per-file DHT announcements. It is more complex than your proposal, but it addresses the same underlying scaling problem. 
+
+sounds good, but i dont like IPFS, because in my opinion, IPFS is just a slow version of bittorrent... do you know more similar projects?
+
+try harder to find "large-scale filesharing" software, to solve the problem of "sharing billions of files across billions of computers"
+
+note: the shared files are not always small. most are small (around 1MB), but files can be as big as 1GB (or even more...), so ideally, the software should support tree hashes (TTH, AICH, BTRH, ...)
+
+note: few nodes of the network are "large nodes", usually servers in datacenters with gigabit-internet-connections (like 20Gbps) and static IP addresses and many terabytes of diskspace, so these "large nodes" can work as "full mirrors", hosting the full dataset of the "billion files". but most nodes are "small nodes" (or "homeservers") with only about 10Mbps uplink (or no uplink at all = "leech-only nodes") and dynamic IP addresses and just a few gigabytes of diskspace. but the software should make it easy (and efficient) also for "small nodes" to participate in the network, by mirroring only a small part of the "billion files" ("sparse mirroring")
+
+maybe the software should use some hybrid approach of "peer discovery", with long-lived "catch-all announces" for "large nodes" (caslist.txt, similar to trackerlist.txt in bittorrent), and with "short-lived some-files announces" for "small nodes"
+
+"long-lived catch-all announce" as in "i have too many files to announce all of them separately, so just assume that i have all files for the next 24 hours and send all your download requests to me"
+
+"short-lived some-files announces" as in "i have this set of files at this IP address for the next 15 minutes"
+
+...and maybe some levels in between, maybe based on bloom filters, to compress a "medium"-sized list of hashes, when the list of files becomes too big to announce every file separately
+
+generally, i want to minimize the "bookkeeping overhead", so only a small part of the network bandwidth is used for "publishing and searching", so most of the network bandwidth is used for actual payload traffic (for transferring the billion files between the billion computers)
+
+all this also reminds me of my "search for the perfect peer to peer app" at [<https://github.com/milahu/p2p-killerapp>](https://github.com/milahu/p2p-killerapp) ... "peer-to-peer is hard!"
+
+## Response:
+
+1/2/2027, 1:25:35 PM
+
+I’ll look for systems that actually combine large permanent mirrors with sparse, transient peers, including older P2P research prototypes, and compare their content-routing and large-file verification mechanisms.
+
+> **Worked**
+>
+> **Searched the web**
+>
+> **Searched the web**
+>
+> **Checking Citation Accuracy and Length**
+>
+> Worked for 6m 22s
+
+I found some substantially better matches this time. In particular, **the Advanced Direct Connect (ADC) network already implements your idea of compressing file inventories into Bloom filters**, and the Hypercore protocol implements sparse mirroring with Merkle trees without requiring individual DHT announcements for every file.
+
+There is also an established field of research into *peer-assisted content delivery networks* (peer-assisted CDNs), which is almost exactly your proposed combination of datacenter servers and residential peers.
+
+One important distinction: the challenge is not merely distributing billions of files, but doing so with **arbitrary sparse replication, minimal bookkeeping and cryptographically verified multi-source downloads**.
+
+# 1. AirDC++ / Advanced Direct Connect - Bloom filters and TTH
+
+- [AirDC++ Web Client](https://airdcpp.net/)
+- [ADC protocol extensions](https://adc.sourceforge.io/versions/ADC-EXT-1.0.4.html)
+- [ADCH++ hub software](https://adchpp.sourceforge.io/)
+
+<badge color="success">Especially relevant</badge>
+
+Direct Connect is much closer to your proposal than I initially realized.
+
+Its ADC protocol includes an extension called **`BLOM`**. Instead of uploading a complete list of file hashes to the hub, a client uploads a Bloom filter representing its inventory.
+
+When someone searches for a TTH hash, the hub uses the filters to decide which clients should receive the query. \<Cite refs={\["turn311899675search6","turn311899675search3"\]}/\>
+
+This is implemented software, not just a theoretical proposal.
+
+<card gap={2}>
+  <box border radius="md" padding={3} align="center">
+    **ADC hub**
+    <caption>Filters and routes TTH searches</caption>
+  </box>
+  <svg viewBox="0 0 300 48" width="100%">
+    {#each [50,150,250] as x}
+      <path d={`M150 0 L${x} 45`} stroke="currentColor" strokeOpacity=".4" strokeWidth="1.5" fill="none"/>
+    {/each}
+  </svg>
+  <grid columns={3} gap={2}>
+    <grid-item>
+      <box border radius="md" padding={2} align="center">
+        <icon name="server" size="2xl"/>
+        Archive server
+        <caption>Millions of files</caption>
+      </box>
+    </grid-item>
+    <grid-item>
+      <box border radius="md" padding={2} align="center">
+        <icon name="hard-drive" size="2xl"/>
+        Homeserver
+        <caption>Thousands of files</caption>
+      </box>
+    </grid-item>
+    <grid-item>
+      <box border radius="md" padding={2} align="center">
+        <icon name="laptop" size="2xl"/>
+        Desktop peer
+        <caption>Individual files</caption>
+      </box>
+    </grid-item>
+  </grid>
+  <caption>Payload transfers take place directly between peers, rather than passing through the hub.</caption>
+</card>
+
+AirDC++ also supports:
+
+- Tiger Tree Hashes (TTH).
+- Segmented, simultaneous downloads from multiple peers.
+- Partial file lists, fetched on demand.
+- Automatic alternative-source discovery.
+- Linux server and NAS installations.
+- Web API for automation.
+
+Its website explicitly advertises sharing **millions of files and more than a petabyte of data from a single client**. \<Cite refs={\["turn311899675search4","turn311899675search2"\]}/\>
+
+ADCH++ estimates its Bloom filter storage requirement at approximately 1.5 bytes per shared file. For a billion files that would still be around 1.5 GB, but it is considerably smaller than a full TTH inventory.
+
+**What's missing:** a global, hierarchical network of interoperating hubs and an explicit catch-all announcement for complete mirrors. Current DC communities generally operate at the scale of thousands of users per hub, not billions.
+
+Nevertheless, ADC's `BLOM` extension is something I would study closely.
+
+# 2. Hypercore / Hyperdrive - sparse replication of enormous datasets
+
+- [Hypercore](https://github.com/holepunchto/hypercore)
+- [Hyperdrive](https://github.com/holepunchto/hyperdrive)
+- [Hyperswarm](https://github.com/holepunchto/hyperswarm)
+- [drives - command-line client](https://github.com/holepunchto/drives)
+
+<badge color="success">Especially relevant</badge>
+
+Previously known as the Dat protocol.
+
+Hypercore addresses the announcement problem by changing the unit of discovery from a **file to an entire dataset**.
+
+A dataset is represented using append-only logs protected by signed Merkle trees. Peers communicate which parts of those logs they have using compressed availability bitfields.
+
+<card gap={2}>
+  <title size="md">Sparse replication</title>
+  <caption>Each square represents part of the same dataset.</caption>
+  {#each [{name:"Full mirror",bits:[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]},{name:"Homeserver A",bits:[1,1,0,0,0,0,1,1,0,0,0,0,0,0,0,0]},{name:"Homeserver B",bits:[0,0,0,1,1,0,0,0,0,1,1,0,0,0,1,0]},{name:"Desktop",bits:[0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0]}] as p}
+    <caption>{p.name}</caption>
+    <svg viewBox="0 0 320 22" width="100%">
+      {#each p.bits as bit,i}
+        <rect x={i*20+1} y="1" width="17" height="19" rx="3" fill={bit?"#16a34a":"#88888820"} stroke={bit?"#16a34a":"#88888840"}/>
+      {/each}
+    </svg>
+  {/each}
+  <row wrap="wrap" align="center">
+    <box background="#16a34a" size="12px" radius="sm"/>
+    <caption>Available locally</caption>
+    <box background="#88888820" border size="12px" radius="sm"/>
+    <caption>Not stored</caption>
+  </row>
+</card>
+
+All these peers can participate in one dataset swarm, without announcing each individual file.
+
+Hypercore supports:
+
+- BLAKE2b-256 Merkle trees.
+- Random access to authenticated data.
+- Sparse downloads and replication.
+- Compressed bitfields.
+- Incremental dataset updates.
+- DHT-based swarm discovery.
+- NAT traversal.
+
+\<Cite refs={\["turn371943022search2","turn781550997search0","turn781550997search5"\]}/\>
+
+Hyperdrive adds a sparse, remotely browsable filesystem on top.
+
+There is even an existing CLI for seeding and mirroring drives:
+
+<Cite ref="turn781550997search1"/>
+
+**Limitations:**
+
+- Files are normally addressed within a drive, rather than globally by their raw content hashes.
+- Discovering a specific rare block among millions of peers remains a routing challenge.
+- The principal implementation uses JavaScript, which, judging by your `p2p-killerapp` requirements, might not be your preferred implementation language.
+
+Still, Hypercore's sparse replication and availability encoding are extremely relevant.
+
+# 3. Apt-P2P - almost your exact hybrid architecture, implemented in 2008
+
+- [Apt-P2P paper and architecture](https://citeseerx.ist.psu.edu/document?doi=3586dafa82ec2e182c8e3756ce11e3bd090915a5&repid=rep1&type=pdf)
+- [Archived Debian source packages](https://snapshot.debian.org/package/apt-p2p/)
+
+This project implemented peer-assisted distribution of Debian packages.
+
+It worked approximately like this:
+
+1.  Large official HTTP package mirrors hosted the complete dataset.
+2.  Residential computers downloaded individual packages.
+3.  Downloaded packages were cached and their hashes announced to a Kademlia DHT.
+4.  Other computers downloaded packages directly from those peers over HTTP.
+5.  Official mirrors supplied missing files or supplemented slow peers.
+
+Crucially, peers were **HTTP servers serving files identified by their hashes**.
+
+Large packages could also be split into pieces and downloaded from multiple sources. Piece-hash lists were stored separately when they became too large for individual DHT messages. \<Cite refs={\["turn843703652search52","turn843703652search0"\]}/\>
+
+This is perhaps the closest historical implementation of your large-mirror/small-peer idea.
+
+Its related project, [DebTorrent](https://wiki.debian.org/DebTorrent), also encountered the problem that there were too many packages for individual torrents but too many objects for one enormous conventional torrent.
+
+Both are historical projects. Apt-P2P was removed from Debian in 2017 because it was unmaintained. <Cite ref="turn296430347search4"/>
+
+# 4. CernVM-FS - a real HTTP CAS filesystem with 1.5 billion files
+
+- [github.com/cvmfs/cvmfs](https://github.com/cvmfs/cvmfs)
+- [CernVM-FS at Extreme Scales - research paper](https://cds.cern.ch/record/2919398/files/document.pdf)
+
+<card gap={2}>
+  <caption>CERN-hosted repositories, reported in a 2024 paper</caption>
+  <title size="2xl" color="success">1.5 billion files</title>
+  <Chart content={{"chartType":"bar","xKey":"period","series":[{"dataKey":"count","label":"Files","valueFormat":"compact"}],"data":[{"period":"2020","count":400000000},{"period":"2023","count":1500000000}]}}/>
+  <caption>Approximately fourfold growth within three years. <Cite ref="turn311396377view2"/></caption>
+</card>
+
+CernVM-FS is not merely designed for your target number of files. It has already operated at that scale.
+
+It implements:
+
+- Content-addressed storage.
+- Merkle trees for file data and metadata.
+- Ordinary HTTP servers.
+- Full repository mirrors.
+- Shared HTTP caches.
+- On-demand transfer of data and metadata.
+- Local sparse caching.
+- A FUSE filesystem.
+
+<Cite ref="turn861475924search1"/>
+
+A client does not need to know about every file in an entire repository, or download a full inventory before accessing one file.
+
+The important limitation is that CernVM-FS is a hierarchical origin/mirror/cache system, not an open residential P2P network.
+
+But it provides compelling evidence that the large-mirror half of your proposed architecture can work at billion-file scale.
+
+# 5. Rucio - a billion-scale replica index, independent of IPFS
+
+[github.com/rucio/rucio](https://github.com/rucio/rucio)
+
+This is CERN's scientific data management system, not the similarly named P2P application I mentioned earlier.
+
+<grid columns={2} gap={2}>
+  <grid-item>
+    <card gap={1}>
+      <caption>Files</caption>
+      <title size="xl" tabularNums={true}>1 billion+</title>
+    </card>
+  </grid-item>
+  <grid-item>
+    <card gap={1}>
+      <caption>Total stored data</caption>
+      <title size="xl">1 exabyte+</title>
+    </card>
+  </grid-item>
+  <grid-item>
+    <card gap={1}>
+      <caption>Data centers</caption>
+      <title size="xl">120+</title>
+    </card>
+  </grid-item>
+  <grid-item>
+    <card gap={1}>
+      <caption>Annual access and transfers</caption>
+      <title size="xl">4 exabytes+</title>
+    </card>
+  </grid-item>
+</grid>
+
+These are reported figures for its ATLAS installation. <Cite ref="turn397025213search0"/>
+
+Rucio maintains replica-location metadata, groups files into datasets, selects transfer sources and supports automatic replication policies.
+
+It is a genuine alternative to IPNI if what you primarily want is a **large-scale replica catalogue**.
+
+However, its identifiers are not inherently content hashes, and it relies on managed infrastructure rather than a public P2P network of homeservers.
+
+# 6. Pelican / XRootD - namespace-level announcements
+
+- [Pelican Platform](https://github.com/PelicanPlatform/pelican)
+- [XRootD](https://github.com/xrootd/xrootd)
+
+Pelican implements something conceptually very similar to your **catch-all announcements**.
+
+Storage servers advertise entire namespace prefixes to federation directors, rather than individually advertising every accessible file.
+
+Its architecture distinguishes between:
+
+- **Origins:** authoritative storage servers.
+- **Caches:** servers storing subsets of the data.
+- **Directors:** services responsible for locating appropriate origins and caches.
+- **Clients:** consumers of data.
+
+It even supports availability probes from directors to origin and cache servers. \<Cite refs={\["turn861475924search2","turn861475924search4"\]}/\>
+
+XRootD, used extensively at CERN, implements hierarchies of redirectors that locate files on distributed storage servers and cache their location information.
+
+The permanent index does not necessarily need to contain every file location. <Cite ref="turn650591308search3"/>
+
+This would be an interesting model for implementing namespace announcements such as:
+
+The existing systems use logical paths rather than raw content hashes, however.
+
+# 7. Dragonfly - peer-assisted distribution with intelligent scheduling
+
+[github.com/dragonflyoss/dragonfly](https://github.com/dragonflyoss/dragonfly)
+
+Dragonfly is an open-source CNCF project for high-performance, peer-assisted file distribution.
+
+It supports:
+
+- Ordinary HTTP origins.
+- Dedicated seed peers.
+- Dynamic download peers.
+- Multi-source segmented downloads.
+- Piece-hash verification.
+- Configurable cache storage.
+- Automatic garbage collection.
+- Bandwidth-aware scheduling.
+
+\<Cite refs={\["turn468488868search0","turn468488868search2"\]}/\>
+
+A download task is created on demand, and the scheduler coordinates the peers requesting and caching that content.
+
+The origin does not have to publish every file individually before downloading begins.
+
+Its principal limitation for your application is that it uses managed schedulers and URL-derived task identifiers rather than a universal decentralized file-hash namespace.
+
+# 8. Uber Kraken - high-performance P2P distribution of large blobs
+
+[github.com/uber/kraken](https://github.com/uber/kraken)
+
+Kraken is a P2P-powered Docker registry.
+
+Uber reports production performance including:
+
+<grid columns={2} gap={2}>
+  <grid-item>
+    <card gap={1}>
+      <caption>Hosts per cluster</caption>
+      <title size="xl">15,000+</title>
+    </card>
+  </grid-item>
+  <grid-item>
+    <card gap={1}>
+      <caption>Blob transfers per day</caption>
+      <title size="xl">1 million+</title>
+    </card>
+  </grid-item>
+  <grid-item>
+    <card gap={1}>
+      <caption>Daily transfers of 1 GB+ blobs</caption>
+      <title size="xl">100,000</title>
+    </card>
+  </grid-item>
+  <grid-item>
+    <card gap={1}>
+      <caption>Practical maximum blob size</caption>
+      <title size="xl">20 GB</title>
+    </card>
+  </grid-item>
+</grid>
+
+<Cite ref="turn468488868search9"/>
+
+It demonstrates how fast peer-assisted content-addressed distribution can be when optimized for throughput.
+
+It is designed for managed clusters, however, rather than dynamic residential peers on the public Internet.
+
+# 9. Xunlei - a large-scale multi-protocol filesharing application
+
+[Research paper: Xunlei - Peer-Assisted Download Acceleration on a Massive Scale](https://cse.engineering.nyu.edu/~ross/papers/Xunlei.pdf)
+
+The Chinese Xunlei (Thunder) downloader implemented an especially interesting form of hybrid file sharing, sometimes described as **P2SP - peer-to-server-and-peer**.
+
+It combines:
+
+- HTTP and FTP servers.
+- BitTorrent.
+- eDonkey.
+- Its own proprietary P2P network.
+- Centralized cross-protocol hash and source indexes.
+
+When users downloaded files, the application reported associations between its internal file identifier and the available download sources.
+
+This allowed subsequent clients to obtain identical content from otherwise independent protocols. <Cite ref="turn487072649search51"/>
+
+Researchers studying the network in 2010-2011 observed more than five million distinct DHT peer endpoints over 72 hours and established that its trackers indexed millions of files. <Cite ref="turn311396377view1"/>
+
+This is a fascinating precedent for your earlier idea of a universal file-hash translation and source-discovery service.
+
+Unfortunately, Xunlei is proprietary software.
+
+# 10. Shark / Coral - locality-aware distributed caching
+
+- [Shark filesystem](https://www.scs.stanford.edu/shark/)
+- [CoralCDN research paper](https://www.usenix.org/conference/nsdi-04/democratizing-content-publication-coral)
+
+Shark is a historical research filesystem that combines conventional authoritative file servers with cooperative caching among clients.
+
+Clients can retrieve identical files and file chunks from nearby peers, even if those files originally came from different servers.
+
+It uses Coral's **distributed sloppy hash table (DSHT)**, an interesting variation of conventional DHTs optimized for locating nearby replicas and avoiding hot spots. <Cite ref="turn637096176search0"/>
+
+This is particularly relevant to your small-node scenario: peer selection should consider geographic proximity, latency, available upload capacity and network topology, not merely whether a peer possesses the requested hash.
+
+Another related prototype is [CoBlitz](https://codeen.cs.princeton.edu/coblitz/), which distributes large files by splitting HTTP requests into byte ranges and spreading cached chunks across cooperating servers. It requires no modifications to ordinary HTTP origin servers.
+
+# 11. Named Data Networking (NDN) - prefix routing and opportunistic caching
+
+- [Named Data Networking](https://named-data.net/)
+- [NDN tools](https://github.com/named-data/ndn-tools)
+
+NDN takes the idea of content routing considerably further.
+
+Instead of routing packets primarily according to destination IP addresses, it routes requests according to content names and their prefixes.
+
+Large providers can advertise a namespace, while intermediate nodes cache individual objects opportunistically without needing to publish a global announcement for every cached packet. <Cite ref="turn692399097search0"/>
+
+There are working implementations, including segmented file-transfer tools called `ndnget` and `ndnserve`. <Cite ref="turn990003128search3"/>
+
+It is not a ready-made raw-hash CAS network, but the distinction between **prefix-level routing and local content caching** is worth studying.
+
+------------------------------------------------------------------------
+
+# Evidence that hybrid P2P works at large scale
+
+Two particularly relevant commercial systems:
+
+| System | Architecture | Reported results |
+|----|----|----|
+| Akamai NetSession | CDN + residential peers | 25 million users; 70-80% traffic offloaded to peers in a 2013 study. <Cite ref="turn923453082search71"/> |
+| Windows Delivery Optimization | HTTP origins + dedicated caches + residential peers | Simultaneous multi-source transfers with SHA-256 verification of individual pieces. <Cite ref="turn923453082search0"/> |
+
+Even conventional eDonkey reached impressive scales.
+
+The 2008 paper [Ten weeks in the life of an eDonkey server](https://arxiv.org/abs/0809.3415) analyzed traffic involving:
+
+- 275 million distinct file identifiers.
+- 90 million distinct client identifiers.
+- Almost nine billion messages.
+
+These were cumulative observations over ten weeks, not simultaneous users. <Cite ref="turn296430347search59"/>
+
+So hundreds of millions of files are not unprecedented even in conventional decentralized filesharing networks.
+
+------------------------------------------------------------------------
+
+# How I would improve your announcement architecture
+
+I like your classification of nodes by inventory size. But I would take it one step further and **separate content availability announcements from network reachability announcements**.
+
+These are two different kinds of information, changing at completely different rates.
+
+## 1. Separate inventory from IP address
+
+Suppose a homeserver has 10,000 files.
+
+Its dynamic IP address changes, but the 10,000 files are unchanged.
+
+Instead of refreshing 10,000 associations:
+
+Store the stable node identifier separately:
+
+And maintain one short-lived network location record:
+
+<grid columns={2} gap={2}>
+  <grid-item>
+    <card gap={2}>
+      <title size="md">Inventory index</title>
+      <caption>Updated when files change</caption>
+      <box border radius="md" padding={2} gap={1}>
+        `hash_A → node_42`
+
+        `hash_B → node_42`
+
+        `hash_C → node_42`
+      </box>
+    </card>
+
+  </grid-item>
+  <grid-item>
+    <card gap={2}>
+      <title size="md">Reachability index</title>
+      <caption>Updated when connection changes</caption>
+      <box border radius="md" padding={2} gap={1}>
+        `node_42 → IP:port`
+
+        `TTL = 15 minutes`
+      </box>
+    </card>
+
+  </grid-item>
+</grid>
+
+When the machine goes offline, its inventory information can remain in the system but be excluded from active search results.
+
+When the machine reconnects, it only needs to refresh its reachability record, provided the inventory is still valid.
+
+This could substantially reduce bookkeeping for dynamic-IP homeservers.
+
+IPNI is worth revisiting in this context, even if you dislike IPFS: IPNI is primarily a separate **content-routing system**, not a payload-transfer protocol. Its indexer already separates provider information from multihash inventories. Adapting it to HTTP CAS retrieval would require integration work, but would not inherently require using IPFS for file transfers. <Cite ref="turn910499169search6"/>
+
+## 2. Adaptive inventory representations
+
+I would define several interchangeable representations for inventory announcements.
+
+| Mode | Representation | Intended users |
+|----|----|----|
+| `NONE` | No inventory | Leech-only clients |
+| `LIST` | Explicit list of hashes | Small peers |
+| `DELTA` | Added and removed hashes | All changing inventories |
+| `FILTER` | Bloom or binary-fuse filter | Medium peers |
+| `BITMAP` | Compressed exact availability bitmap | Dataset mirrors |
+| `RANGES` | Ranges of catalogue object IDs or namespace prefixes | Partition mirrors |
+| `ALL_EXCEPT` | Complete catalogue minus exceptions | Almost-complete mirrors |
+| `ALL` | Single complete-catalogue declaration | Full mirrors |
+
+A complete mirror would effectively be represented as:
+
+While a smaller peer might use:
+
+These are proposed record formats, not an existing standard.
+
+The catalogue identifier is important. A mirror claiming to have *all files in a particular catalogue* is meaningful. A mirror claiming to have *all files in the universe* is not.
+
+## 3. Use compressed bitmaps instead of hashes where possible
+
+If all participants share a common catalogue, assign each file a stable integer ID.
+
+For one billion catalogue entries, a 32-bit integer suffices.
+
+Then a homeserver can announce its exact inventory as a compressed integer set.
+
+Existing libraries:
+
+- [CRoaring - C/C++](https://github.com/RoaringBitmap/CRoaring)
+- [Roaring-rs - Rust](https://github.com/RoaringBitmap/roaring-rs)
+- [Roaring - Go](https://github.com/RoaringBitmap/roaring)
+
+Roaring bitmaps automatically combine sparse arrays, dense bitmaps and run-length representations. <Cite ref="turn990003128search4"/>
+
+For a peer with 1,000 files, even an uncompressed list of 32-bit IDs is just 4 KB.
+
+For a full mirror, the inventory can be represented by one range.
+
+The hash-to-ID catalogue itself should be searchable and downloadable in small partitions, so clients never need to fetch the entire catalogue.
+
+This is optional: arbitrary files outside known catalogues could continue using ordinary hash identifiers.
+
+# 12. The bookkeeping overhead at one billion peers
+
+Let's quantify your scenario.
+
+Assume SHA-256 hashes, 15-minute refresh intervals, and each peer advertising its complete inventory repeatedly.
+
+{@body const \[numPeersLog,setNumPeersLog\] = DIL.useState(9)}  
+{@body const \[numFilesLog,setNumFilesLog\] = DIL.useState(3)}  
+{@body const \[refresh,setRefresh\] = DIL.useState(15)}  
+{@body const peers = 10**numPeersLog}  
+{@body const files = 10**numFilesLog}  
+{@body const bytes = peers*files*32}  
+<card gap={3}>
+
+  <title>Global announcement overhead calculator</title>
+  <row>
+    <label>Online publishing peers</label>
+    <spacer/>
+    **{peers.toLocaleString("en-US")}**
+  </row>
+  <slider min={3} max={9} step={1} value={numPeersLog} onChange={setNumPeersLog} marks={[{value:3,label:"1K"},{value:6,label:"1M"},{value:9,label:"1B"}]}/>
+  <row>
+    <label>Files per peer</label>
+    <spacer/>
+    **{files.toLocaleString("en-US")}**
+  </row>
+  <slider min={0} max={5} step={1} value={numFilesLog} onChange={setNumFilesLog} marks={[{value:0,label:"1"},{value:3,label:"1K"},{value:5,label:"100K"}]}/>
+  <row>
+    <label>Refresh interval</label>
+    <spacer/>
+    **{refresh} min**
+  </row>
+  <slider min={5} max={60} step={5} value={refresh} onChange={setRefresh}/>
+  <divider/>
+  <grid columns={2} gap={2}>
+    <grid-item>
+      <caption>Hash records per refresh</caption>
+      <title size="xl" tabularNums={true}>{(peers*files).toLocaleString("en-US",{notation:"compact",maximumFractionDigits:2})}</title>
+    </grid-item>
+    <grid-item>
+      <caption>Raw hash data per refresh</caption>
+      <title size="xl" tabularNums={true}>{(bytes/1e9).toLocaleString("en-US",{maximumFractionDigits:3})} GB</title>
+    </grid-item>
+    <grid-item>
+      <caption>Global hash data traffic</caption>
+      <title size="xl" color="warning" tabularNums={true}>{(bytes/(refresh*60)/1e9).toLocaleString("en-US",{maximumFractionDigits:6})} GB/s</title>
+    </grid-item>
+    <grid-item>
+      <caption>Per-peer hash data traffic</caption>
+      <title size="xl" tabularNums={true}>{(files*32/(refresh*60)).toLocaleString("en-US",{maximumFractionDigits:1})} B/s</title>
+    </grid-item>
+  </grid>
+  <caption>Counts only raw 32-byte hashes. DHT routing, replication, framing, acknowledgements and retries would increase actual traffic.</caption>
+</card>
+
+The interesting result is that transmitting a batch of 1,000 hashes every 15 minutes is actually quite cheap **for an individual homeserver**.
+
+The expensive part is distributing and maintaining a trillion independently routable provider associations across the network.
+
+Therefore:
+
+- Batch by provider.
+- Publish deltas.
+- Refresh reachability independently.
+- Avoid replicating the entire inventory database to every node.
+- Delegate indexing to well-connected nodes.
+- Shard indexes across those nodes.
+
+One billion clients should not imply one billion DHT routing nodes.
+
+## Bloom filters alone are not sufficient
+
+If you have one billion servers, each publishing a Bloom filter with a 1% false-positive probability, an exhaustive search could produce around ten million false matches for an absent file.
+
+The filters reduce inventory size, but do not by themselves provide efficient routing.
+
+I would use:
+
+- Exact inverted indexes for sparse peers.
+- Aggregate, partitioned filters for groups of medium-sized peers.
+- Namespace or catalogue coverage declarations for large mirrors.
+
+This gives you multiple discovery levels without requiring global searches through every peer.
+
+# 13. Tree hashes and large files
+
+For your file-size distribution, I would separate the identity of a file from the verification metadata used during transfer.
+
+| Hash | File identifier | Verified partial downloads | Recommendation |
+|----|----|----|----|
+| MD5 | Yes | No | Legacy compatibility |
+| SHA256 | Yes | No | Conventional flat hash |
+| TTH | Yes | Yes | Direct Connect compatibility |
+| AICH | Yes | Yes | eMule compatibility |
+| BTRH | Yes | Yes | BitTorrent v2 compatibility |
+| BLAKE3 + Bao | Yes | Yes | Modern implementation |
+
+BTRH is particularly useful because BitTorrent v2 defines a deterministic SHA-256 Merkle root for individual non-empty files, independent of their filenames and containing torrents. <Cite ref="turn650591308search1"/>
+
+For a 1 GiB file divided into 1 MiB pieces:
+
+- 1,024 piece hashes.
+- 32 bytes per SHA-256 hash.
+- 32 KiB of piece-layer metadata.
+- Approximately **0.003% metadata overhead** relative to the file size.
+
+That is remarkably small.
+
+Your HTTP CAS servers could serve both data and optional verification metadata, for example:
+
+Ordinary HTTP Range requests could then retrieve independently verifiable pieces from multiple sources.
+
+This proposed `.pieces` endpoint is not an existing BEP requirement; it would need to define an encoding and verification procedure.
+
+# 14. An architecture for your P2P killer app
+
+<box border radius="xl" padding={3} gap={3}>
+  <title size="lg" textAlign="center">Hybrid CAS network</title>
+  <box border radius="md" padding={3} align="center">
+    <icon name="network" size="xl"/>
+    **Discovery infrastructure**
+    <caption>DHT bootstrap · Federated indexes · Provider records</caption>
+  </box>
+  <svg viewBox="0 0 300 44" width="100%">
+    {#each [50,150,250] as x}
+      <path d={`M150 0 L${x} 43`} fill="none" stroke="currentColor" strokeOpacity=".4" strokeDasharray="4 3"/>
+    {/each}
+  </svg>
+  <grid columns={3} gap={2}>
+    <grid-item>
+      <box border radius="md" padding={2} align="center">
+        <icon name="server" size="2xl" color="success"/>
+        **Large mirrors**
+        <caption>20 Gbps</caption>
+        <caption>ALL / RANGES</caption>
+        <caption>Long-lived HTTP</caption>
+      </box>
+    </grid-item>
+    <grid-item>
+      <box border radius="md" padding={2} align="center">
+        <icon name="database" size="2xl" color="#0d96b0"/>
+        **Caches**
+        <caption>Medium bandwidth</caption>
+        <caption>BITMAP / FILTER</caption>
+        <caption>Sparse mirrors</caption>
+      </box>
+    </grid-item>
+    <grid-item>
+      <box border radius="md" padding={2} align="center">
+        <icon name="hard-drive" size="2xl" color="secondary"/>
+        **Small peers**
+        <caption>10 Mbps</caption>
+        <caption>LIST / DELTA</caption>
+        <caption>Dynamic IPs</caption>
+      </box>
+    </grid-item>
+  </grid>
+  <svg viewBox="0 0 300 44" width="100%">
+    <path d="M50 0 L150 40" stroke="#16a34a" strokeWidth="5" fill="none" strokeOpacity=".7"/>
+    <path d="M150 0 L150 40" stroke="#0d96b0" strokeWidth="3" fill="none"/>
+    <path d="M250 0 L150 40" stroke="#888888" strokeWidth="2" fill="none"/>
+  </svg>
+  <box background="surface-secondary" radius="md" padding={3} align="center">
+    <icon name="laptop" size="2xl"/>
+    **Downloading client**
+    <caption>Parallel, tree-hash-verified transfers</caption>
+  </box>
+  <row wrap="wrap" align="center" justify="center">
+    <box background="#88888870" width="18px" height="2px"/>
+    <caption>Discovery</caption>
+    <box background="#16a34a" width="18px" height="4px"/>
+    <caption>Payload</caption>
+  </row>
+</box>
+
+The client should normally search for nearby available sources, start downloading immediately from a fast mirror if necessary, and progressively shift traffic toward participating peers.
+
+Homeservers behind CGNAT would additionally need connection negotiation or NAT traversal. They should not be required to become public index servers.
+
+The large mirrors act as availability guarantees, not necessarily as preferred sources for every byte.
+
+One 20 Gbps mirror has the theoretical upload capacity of **2,000 residential peers with 10 Mbps uplinks**. Those small peers collectively become extremely valuable once there are millions of them.
+
+------------------------------------------------------------------------
+
+# My shortlist
+
+If I were researching the foundations for your proposed application, these are the projects I would prioritize:
+
+| Project | Feature worth borrowing |
+|----|----|
+| **AirDC++ / ADCH++** | TTH, segmented downloads, Bloom-filter inventories |
+| **Hypercore** | Sparse replication, compressed availability, Merkle proofs |
+| **Apt-P2P** | Combining ordinary HTTP mirrors with hash-based residential peers |
+| **CernVM-FS** | Proven billion-file HTTP CAS architecture |
+| **Pelican / XRootD** | Namespace-level provider advertisements and hierarchical discovery |
+| **Rucio** | Billion-scale replica catalogue |
+| **Dragonfly** | Dynamic peer-assisted download scheduling |
+| **Coral / Shark** | Locality-aware distributed source discovery |
+| **Xunlei** | Cross-protocol hash and source translation |
+| **Iroh / Bao** | Modern verified partial-file transfers |
+
+I have verified the documented architectures and reported scale of these projects, but have not benchmarked them myself. None of them has demonstrated your entire target of billions of files across billions of simultaneously connected computers.
+
+I would not try to build the perfect monolithic P2P protocol. I would instead standardize independent, interoperable layers:
+
+1.  **File identity:** hash algorithms and aliases.
+2.  **File transfer:** HTTP, range requests and optional P2P transports.
+3.  **Integrity:** Merkle proofs and piece hashes.
+4.  **Inventory representation:** lists, bitmaps, filters, ranges and catch-all declarations.
+5.  **Discovery:** DHTs, federated indexes, gossip and static server lists.
+
+The key design principle is that **a server should be able to participate in the network at whatever level of complexity it can afford** - from a completely ordinary static HTTP server hosting a petabyte of data to a residential computer contributing a few cached files.
 
 ------------------------------------------------------------------------
 
